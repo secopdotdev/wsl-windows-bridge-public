@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+
+set -u
+
+usage() {
+  printf 'Usage: bin/win-query --pid PID\n' >&2
+}
+
+fail_prerequisite() {
+  printf 'bin/win-query: required executable is missing or unusable: %s\n' "$1" >&2
+  exit 69
+}
+
+if [[ "${1-}" == '--help' || "${1-}" == '-h' ]]; then
+  cat <<'HELP'
+Usage: bin/win-query --pid PID
+Prints {"found":bool,"processes":[...]} for one Windows process id. Read-only.
+exit: 0 found, 4 not found, 6 query failed, 64 usage, 69 prerequisite, 74 internal
+HELP
+  exit 0
+fi
+
+if (( $# != 2 )) || [[ "$1" != --pid ]]; then
+  usage
+  exit 64
+fi
+
+target_pid=$2
+
+script_dir=$(
+  CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P
+) || {
+  printf 'bin/win-query: could not resolve script directory\n' >&2
+  exit 69
+}
+readonly script_dir
+readonly win_pwsh="$script_dir/win-pwsh"
+
+for required_path in \
+  "$win_pwsh" \
+  /usr/bin/jq
+do
+  [[ -x "$required_path" ]] || fail_prerequisite "$required_path"
+done
+
+if [[ ! "$target_pid" =~ ^[0-9]+$ || ${#target_pid} -gt 10 ]] ||
+   (( 10#$target_pid < 1 || 10#$target_pid > 2147483647 ))
+then
+  printf 'bin/win-query: PID must be a decimal integer from 1 through 2147483647\n' >&2
+  usage
+  exit 64
+fi
+target_pid=$((10#$target_pid))
+readonly target_pid
+
+read -r -d '' powershell_query <<'POWERSHELL' || :
+$ErrorActionPreference = 'Stop'
+$targetPid = [int]'__WIN_QUERY_PID__'
+$csv = & "C:\Windows\System32\tasklist.exe" /FI "PID eq $targetPid" /V /FO CSV
+
+$firstLine = if ($csv -is [array]) { $csv[0] } else { $csv }
+
+if (-not $firstLine -or $firstLine -match '^"?INFO:') {
+  [pscustomobject][ordered]@{ found = $false; processes = @() } | ConvertTo-Json -Compress
+} else {
+  $rows = @($csv | ConvertFrom-Csv)
+  $processes = @(
+    $rows | ForEach-Object {
+      [pscustomobject][ordered]@{
+        image_name = [string]$_.'Image Name'
+        pid = [int]$_.PID
+        session_name = [string]$_.'Session Name'
+        session_number = [int]$_.'Session#'
+        mem_usage = [string]$_.'Mem Usage'
+        status = [string]$_.Status
+        user_name = [string]$_.'User Name'
+        cpu_time = [string]$_.'CPU Time'
+        window_title = [string]$_.'Window Title'
+      }
+    }
+  )
+  [pscustomobject][ordered]@{
+    found = ($processes.Count -gt 0)
+    processes = $processes
+  } | ConvertTo-Json -Compress -Depth 5
+}
+POWERSHELL
+readonly powershell_query
+
+script=${powershell_query//__WIN_QUERY_PID__/$target_pid}
+
+envelope=$("$win_pwsh" -Command "$script") || {
+  wrapper_status=$?
+  printf 'bin/win-query: win-pwsh wrapper invocation failed exit=%s\n' "$wrapper_status" >&2
+  exit 6
+}
+
+if ! /usr/bin/jq -e \
+    'type == "object" and
+     (keys | sort == ["exit_code","stderr","stdout"]) and
+     (.exit_code | type == "number") and
+     (.stdout | type == "string") and
+     (.stderr | type == "string")' \
+    <<<"$envelope" >/dev/null
+then
+  printf 'bin/win-query: wrapper_envelope_invalid\n' >&2
+  exit 74
+fi
+
+envelope_stderr=$(/usr/bin/jq -r '.stderr' <<<"$envelope")
+if /usr/bin/grep -Fq 'UtilBindVsockAnyPort' <<<"$envelope_stderr" &&
+   /usr/bin/grep -Fq 'socket failed 1' <<<"$envelope_stderr"
+then
+  printf 'bin/win-query: host_interop_denied\n%s\n' "$envelope_stderr" >&2
+  exit 69
+fi
+
+child_exit=$(/usr/bin/jq -r '.exit_code' <<<"$envelope")
+if (( child_exit != 0 )); then
+  captured_error=$(/usr/bin/jq -r '.stderr | gsub("[\\r\\n]+$"; "")' <<<"$envelope")
+  printf 'bin/win-query: powershell_exit_%s:%s\n' "$child_exit" "${captured_error:-no_stderr}" >&2
+  exit 6
+fi
+
+if ! result_json=$(/usr/bin/jq -cer '.stdout | fromjson' <<<"$envelope"); then
+  printf 'bin/win-query: result_json_parse_failed\n' >&2
+  exit 74
+fi
+
+if ! /usr/bin/jq -e \
+    '((keys | sort) == ["found","processes"]) and
+     (.found | type == "boolean") and
+     (.processes | type == "array") and
+     all(.processes[];
+       ((keys | sort) == ["cpu_time","image_name","mem_usage","pid","session_name","session_number","status","user_name","window_title"]))' \
+    <<<"$result_json" >/dev/null
+then
+  printf 'bin/win-query: result_shape_invalid\n' >&2
+  exit 74
+fi
+
+printf '%s\n' "$result_json"
+
+found=$(/usr/bin/jq -r '.found' <<<"$result_json")
+if [[ "$found" == true ]]; then
+  exit 0
+else
+  exit 4
+fi

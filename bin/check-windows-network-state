@@ -1,0 +1,348 @@
+#!/usr/bin/env bash
+
+set -u
+
+usage() {
+  printf 'Usage: bin/check-windows-network-state [--port PORT]\n' >&2
+}
+
+fail_inventory() {
+  printf 'bin/check-windows-network-state: windows_inventory_error=%s\n' "$1" >&2
+  exit 6
+}
+
+requested_port=''
+port_source=''
+
+if [[ "${1-}" == '--help' || "${1-}" == '-h' ]]; then
+  cat <<'HELP'
+Usage: bin/check-windows-network-state [--port PORT]
+Read-only JSON report of the networking mode, adapters, routes, listeners and WSL firewall state,
+plus a reachability probe of PORT (default: a loopback or wildcard sshd listener).
+exit: 0 reachable, 4 no port to probe, 5 unreachable, 6 inventory failed, 64 usage
+HELP
+  exit 0
+fi
+
+case $# in
+  0)
+    ;;
+  2)
+    if [[ "$1" != --port ]]; then
+      usage
+      exit 64
+    fi
+    requested_port=$2
+    if [[ ! "$requested_port" =~ ^[0-9]+$ || ${#requested_port} -gt 5 ]] ||
+       (( 10#$requested_port < 1 || 10#$requested_port > 65535 )); then
+      printf 'bin/check-windows-network-state: PORT must be a decimal integer from 1 through 65535\n' >&2
+      exit 64
+    fi
+    requested_port=$((10#$requested_port))
+    port_source=caller
+    ;;
+  *)
+    usage
+    exit 64
+    ;;
+esac
+
+script_dir=$(
+  CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P
+) || {
+  printf 'bin/check-windows-network-state: could not resolve script directory\n' >&2
+  exit 6
+}
+readonly script_dir
+readonly resolver="$script_dir/resolve-windows-host"
+readonly win_pwsh="$script_dir/win-pwsh"
+
+if resolver_json=$("$resolver"); then
+  :
+else
+  resolver_status=$?
+  exit "$resolver_status"
+fi
+
+if ! /usr/bin/jq -e \
+    'type == "object" and
+     (keys | sort == ["networking_mode","windows_target"]) and
+     (.networking_mode == "mirrored" or .networking_mode == "nat") and
+     (.windows_target | type == "string" and length > 0)' \
+    <<<"$resolver_json" >/dev/null
+then
+  fail_inventory resolver_contract_invalid
+fi
+
+networking_mode=$(/usr/bin/jq -r '.networking_mode' <<<"$resolver_json")
+windows_target=$(/usr/bin/jq -r '.windows_target' <<<"$resolver_json")
+readonly networking_mode windows_target
+
+read -r -d '' powershell_inventory <<'POWERSHELL' || :
+$ErrorActionPreference = 'Stop'
+$wsl_id = '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}'
+
+$adapters = @(
+  Get-NetAdapter |
+    ForEach-Object {
+      [pscustomobject][ordered]@{
+        if_index = [int]$_.ifIndex
+        name = [string]$_.Name
+        interface_description = [string]$_.InterfaceDescription
+        status = [string]$_.Status
+        link_speed = [string]$_.LinkSpeed
+      }
+    } |
+    Sort-Object if_index, name
+)
+
+$routes = @(
+  Get-NetRoute -AddressFamily IPv4 |
+    ForEach-Object {
+      [pscustomobject][ordered]@{
+        destination_prefix = [string]$_.DestinationPrefix
+        next_hop = [string]$_.NextHop
+        route_metric = [int]$_.RouteMetric
+        interface_index = [int]$_.InterfaceIndex
+        state = [string]$_.State
+      }
+    } |
+    Sort-Object destination_prefix, interface_index, route_metric
+)
+
+$listeners = @(
+  Get-NetTCPConnection -State Listen |
+    ForEach-Object {
+      $process = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+      [pscustomobject][ordered]@{
+        local_address = [string]$_.LocalAddress
+        local_port = [int]$_.LocalPort
+        owning_process = [int]$_.OwningProcess
+        process_name = if ($null -eq $process) { '' } else { [string]$process.Name }
+      }
+    } |
+    Sort-Object local_port, local_address, owning_process
+)
+
+$classic_profiles = @(
+  Get-NetFirewallProfile -PolicyStore ActiveStore |
+    ForEach-Object {
+      [pscustomobject][ordered]@{
+        name = [string]$_.Name
+        enabled = ([string]$_.Enabled -eq 'True')
+        default_inbound_action = [string]$_.DefaultInboundAction
+        default_outbound_action = [string]$_.DefaultOutboundAction
+      }
+    } |
+    Sort-Object name
+)
+
+$classic_rules = @(
+  Get-NetFirewallRule -PolicyStore ActiveStore |
+    Where-Object {
+      $_.Name -match 'WSL|Windows Subsystem' -or
+      $_.DisplayName -match 'WSL|Windows Subsystem'
+    } |
+    ForEach-Object {
+      [pscustomobject][ordered]@{
+        name = [string]$_.Name
+        display_name = [string]$_.DisplayName
+        enabled = ([string]$_.Enabled -eq 'True')
+        direction = [string]$_.Direction
+        action = [string]$_.Action
+        profile = [string]$_.Profile
+        policy_store_source_type = [string]$_.PolicyStoreSourceType
+      }
+    } |
+    Sort-Object name, direction, action
+)
+
+$hyper_v_settings = @(
+  Get-NetFirewallHyperVVMSetting -PolicyStore ActiveStore |
+    Where-Object { [string]$_.VMCreatorId -eq $wsl_id } |
+    ForEach-Object {
+      [pscustomobject][ordered]@{
+        vm_creator_id = $wsl_id
+        enabled = ([string]$_.Enabled -eq 'True')
+        default_inbound_action = [string]$_.DefaultInboundAction
+        default_outbound_action = [string]$_.DefaultOutboundAction
+        loopback_enabled = ([string]$_.LoopbackEnabled -eq 'True')
+      }
+    }
+)
+
+if ($hyper_v_settings.Count -ne 1) {
+  throw "Expected exactly one WSL Hyper-V firewall setting; found $($hyper_v_settings.Count)"
+}
+
+$hyper_v_rules = @(
+  Get-NetFirewallHyperVRule -PolicyStore ActiveStore |
+    Where-Object { [string]$_.VMCreatorId -eq $wsl_id } |
+    ForEach-Object {
+      [pscustomobject][ordered]@{
+        name = [string]$_.Name
+        display_name = [string]$_.DisplayName
+        enabled = ([string]$_.Enabled -eq 'True')
+        direction = [string]$_.Direction
+        action = [string]$_.Action
+        vm_creator_id = $wsl_id
+        protocol = [string]$_.Protocol
+        local_ports = @($_.LocalPorts | ForEach-Object { [string]$_ })
+        remote_ports = @($_.RemotePorts | ForEach-Object { [string]$_ })
+      }
+    } |
+    Sort-Object name, direction, action
+)
+
+[pscustomobject][ordered]@{
+  computer_name = [string]$env:COMPUTERNAME
+  windows_last_boot_up_time_utc = (Get-CimInstance -ClassName Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture)
+  adapters = $adapters
+  routes = $routes
+  listeners = $listeners
+  firewall = [pscustomobject][ordered]@{
+    classic_profiles = $classic_profiles
+    classic_rules = $classic_rules
+    hyper_v_setting = $hyper_v_settings[0]
+    hyper_v_rules = $hyper_v_rules
+  }
+} | ConvertTo-Json -Depth 10 -Compress
+POWERSHELL
+readonly powershell_inventory
+
+if envelope=$("$win_pwsh" -Command "$powershell_inventory"); then
+  :
+else
+  wrapper_status=$?
+  fail_inventory "wrapper_failed_exit_${wrapper_status}"
+fi
+
+if ! /usr/bin/jq -e \
+    'type == "object" and
+     (keys | sort == ["exit_code","stderr","stdout"]) and
+     (.exit_code | type == "number") and
+     (.stdout | type == "string") and
+     (.stderr | type == "string")' \
+    <<<"$envelope" >/dev/null
+then
+  fail_inventory wrapper_envelope_invalid
+fi
+
+child_exit=$(/usr/bin/jq -r '.exit_code' <<<"$envelope")
+if (( child_exit != 0 )); then
+  captured_error=$(/usr/bin/jq -r '.stderr | gsub("[\\r\\n]+$"; "")' <<<"$envelope")
+  fail_inventory "powershell_exit_${child_exit}:${captured_error:-no_stderr}"
+fi
+
+if ! windows_json=$(/usr/bin/jq -cer '.stdout | fromjson' <<<"$envelope"); then
+  captured_error=$(/usr/bin/jq -r '.stderr | gsub("[\\r\\n]+$"; "")' <<<"$envelope")
+  fail_inventory "powershell_stdout_not_json:${captured_error:-no_stderr}"
+fi
+
+if ! /usr/bin/jq -e --arg wsl_id '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' '
+  def exact_keys($keys): (keys | sort) == ($keys | sort);
+  type == "object" and
+  exact_keys(["adapters","computer_name","firewall","listeners","routes","windows_last_boot_up_time_utc"]) and
+  (.computer_name | type == "string" and length > 0) and
+  (.windows_last_boot_up_time_utc | type == "string" and length > 0) and
+  (.adapters | type == "array" and length > 0) and
+  all(.adapters[];
+    exact_keys(["if_index","interface_description","link_speed","name","status"])) and
+  ([.adapters[] | select(.status == "Up")] | length >= 1) and
+  (.routes | type == "array" and length > 0) and
+  all(.routes[];
+    exact_keys(["destination_prefix","interface_index","next_hop","route_metric","state"])) and
+  (.listeners | type == "array" and length > 0) and
+  all(.listeners[];
+    exact_keys(["local_address","local_port","owning_process","process_name"]) and
+    (.local_port | type == "number" and . >= 1 and . <= 65535)) and
+  (.firewall | type == "object" and
+    exact_keys(["classic_profiles","classic_rules","hyper_v_rules","hyper_v_setting"])) and
+  (.firewall.classic_profiles | type == "array" and length == 3) and
+  ([.firewall.classic_profiles[].name] == ["Domain","Private","Public"]) and
+  all(.firewall.classic_profiles[];
+    exact_keys(["default_inbound_action","default_outbound_action","enabled","name"]) and
+    (.enabled == true)) and
+  (.firewall.classic_rules | type == "array") and
+  all(.firewall.classic_rules[];
+    exact_keys(["action","direction","display_name","enabled","name","policy_store_source_type","profile"])) and
+  (.firewall.hyper_v_setting | type == "object" and
+    exact_keys(["default_inbound_action","default_outbound_action","enabled","loopback_enabled","vm_creator_id"]) and
+    .vm_creator_id == $wsl_id and
+    .enabled == true and
+    .loopback_enabled == true) and
+  (.firewall.hyper_v_rules | type == "array") and
+  all(.firewall.hyper_v_rules[];
+    exact_keys(["action","direction","display_name","enabled","local_ports","name","protocol","remote_ports","vm_creator_id"]) and
+    .vm_creator_id == $wsl_id and
+    (.local_ports | type == "array") and
+    (.remote_ports | type == "array"))
+' <<<"$windows_json" >/dev/null
+then
+  fail_inventory substantive_state_validation_failed
+fi
+
+if [[ -n "$requested_port" ]]; then
+  windows_port=$requested_port
+else
+  if ! windows_port=$(
+    /usr/bin/jq -er '
+      (["127","0","0","1"] | join(".")) as $ipv4_loopback |
+      (["0","0","0","0"] | join(".")) as $ipv4_wildcard |
+      first(
+        .listeners[] |
+        select((.process_name | ascii_downcase) == "sshd") |
+        select(
+          .local_address == $ipv4_loopback or
+          .local_address == $ipv4_wildcard or
+          .local_address == "::1" or
+          .local_address == "::"
+        ) |
+        .local_port
+      )
+    ' <<<"$windows_json"
+  ); then
+    printf '%s\n' \
+      'bin/check-windows-network-state: no loopback/wildcard sshd listener found; rerun with --port PORT' >&2
+    exit 4
+  fi
+  port_source=sshd_listener
+fi
+readonly windows_port port_source
+
+if WINDOWS_TARGET=$windows_target WINDOWS_PORT=$windows_port \
+  /usr/bin/timeout 3 /usr/bin/bash --noprofile --norc -c \
+    'exec 3<>"/dev/tcp/${WINDOWS_TARGET}/${WINDOWS_PORT}"' \
+    </dev/null >/dev/null 2>&1
+then
+  reachable=true
+else
+  reachable=false
+fi
+
+/usr/bin/jq -cn \
+  --arg networking_mode "$networking_mode" \
+  --arg windows_target "$windows_target" \
+  --argjson port "$windows_port" \
+  --arg source "$port_source" \
+  --argjson reachable "$reachable" \
+  --argjson windows "$windows_json" \
+  '
+  # PowerShell'"'"'s Sort-Object is culture-aware (case-insensitive-ish), which can
+  # disagree with a strict ordinal sort_by (e.g. lowercase "wsl-..." vs uppercase
+  # "WslCore-..." rule names) once custom-named rules are added alongside the
+  # built-in ones. Re-sort ordinally here so this is always the single source of
+  # truth for ordering, regardless of what the PowerShell layer produced.
+  ($windows.firewall.classic_rules | sort_by(.name,.direction,.action)) as $classic_rules |
+  ($windows.firewall.hyper_v_rules | sort_by(.name,.direction,.action)) as $hyper_v_rules |
+  {
+    networking_mode:$networking_mode,
+    windows_target:$windows_target,
+    reachability:{port:$port,source:$source,reachable:$reachable},
+    windows:($windows |
+      .firewall.classic_rules = $classic_rules |
+      .firewall.hyper_v_rules = $hyper_v_rules)
+  }'
+
+[[ "$reachable" == true ]] || exit 5

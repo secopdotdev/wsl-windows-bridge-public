@@ -1,0 +1,19 @@
+[Unit]
+Description=WSL loopback HTTP trigger for bin/win-open-url (opens Windows-native links/files on GET)
+After=network.target
+
+[Service]
+Type=simple
+# systemd --user services do not inherit the $WSL_INTEROP socket that an interactive
+# WSL session/pty has. bin/win-open-trigger-server shells out to bin/win-open-url,
+# which shells out to bin/win-pwsh two hops down; win-pwsh requires WSL_INTEROP to
+# point at a valid Unix socket or it exits 69. /run/WSL/1_interop is the stable,
+# boot-persistent interop socket that exists independent of any interactive session,
+# so pin it here explicitly for this unit's process.
+Environment=WSL_INTEROP=/run/WSL/1_interop
+ExecStart=%h/.local/share/wsl-windows-bridge/bin/win-open-trigger-server
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

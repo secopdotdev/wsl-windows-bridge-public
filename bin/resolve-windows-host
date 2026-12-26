@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+
+set -u
+
+resolve_windows_host() {
+  local mode=${1-}
+  local nat_next_hop=${2-}
+  local octet
+  local -a octets
+
+  case "$mode" in
+    mirrored)
+      /usr/bin/jq -cn \
+        --arg networking_mode mirrored \
+        --arg windows_target localhost \
+        '{networking_mode:$networking_mode,windows_target:$windows_target}'
+      ;;
+    nat)
+      if [[ -z "$nat_next_hop" || "$nat_next_hop" == *$'\n'* || "$nat_next_hop" == *$'\r'* ]]; then
+        printf 'nat_default_route_missing\n' >&2
+        return 3
+      fi
+
+      IFS=. read -r -a octets <<<"$nat_next_hop"
+      if (( ${#octets[@]} != 4 )); then
+        printf 'nat_default_route_malformed=%s\n' "$nat_next_hop" >&2
+        return 3
+      fi
+
+      for octet in "${octets[@]}"; do
+        if [[ ! "$octet" =~ ^[0-9]+$ || ${#octet} -gt 3 ]] ||
+           (( 10#$octet < 0 || 10#$octet > 255 )); then
+          printf 'nat_default_route_malformed=%s\n' "$nat_next_hop" >&2
+          return 3
+        fi
+      done
+
+      /usr/bin/jq -cn \
+        --arg networking_mode nat \
+        --arg windows_target "$nat_next_hop" \
+        '{networking_mode:$networking_mode,windows_target:$windows_target}'
+      ;;
+    *)
+      printf 'unsupported_networking_mode=%q\n' "$mode" >&2
+      return 2
+      ;;
+  esac
+}
+
+main() {
+  local mode
+  local nat_next_hop=''
+
+  mode=$(/usr/bin/wslinfo --networking-mode) || mode=''
+  if [[ "$mode" == nat ]]; then
+    nat_next_hop=$(
+      /usr/sbin/ip -4 route show default |
+        /usr/bin/awk 'NR==1 {print $3}'
+    )
+  fi
+
+  resolve_windows_host "$mode" "$nat_next_hop"
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  if [[ "${1-}" == '--help' || "${1-}" == '-h' ]]; then
+    printf '%s\n' 'Usage: bin/resolve-windows-host' \
+      'Prints {"networking_mode","windows_target"}: how to reach the Windows host from WSL right now.' \
+      'exit: 0 resolved, 2 unsupported networking mode, 3 NAT default route missing or malformed'
+    exit 0
+  fi
+  main "$@"
+fi

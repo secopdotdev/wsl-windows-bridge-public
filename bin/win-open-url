@@ -1,0 +1,405 @@
+#!/usr/bin/env bash
+
+set -u
+
+# SECONDARY defense-in-depth ONLY. splice_literal (below) is the actual guarantee that the URL is
+# spliced into the composed PowerShell script literally; this line exists to additionally cover
+# any FUTURE ${var//pattern/replacement} substitution added to this file. See bin/win-launch's own
+# identical guard/comment for the full rationale (it documents the measured, shipped
+# `&`-corruption defect this guards against) -- the `2>/dev/null || :` is mandatory,
+# not decorative: a bash that does not know this option fails loudly with rc=1 otherwise.
+shopt -u patsub_replacement 2>/dev/null || :
+
+# The two reserved placeholder tokens the launch-round-trip PowerShell template is spliced over.
+readonly WOU_URL_TOKEN='__WOU_URL__'
+readonly WOU_DRIVE_TOKEN='__WOU_DRIVE__'
+
+usage() {
+  printf 'Usage: bin/win-open-url <url>\n' >&2
+  printf '       bin/win-open-url --help\n' >&2
+}
+
+# show_help must never read $win_pwsh, run the prerequisite loop, or touch the discovery
+# function -- --help is self-sufficient and inert, no matter what WIN_OPEN_URL_PWSH_OVERRIDE (or
+# anything else) points at. Plain printf/heredoc only, no ANSI escape sequences anywhere -- there
+# is no color to gate on isatty/NO_COLOR.
+show_help() {
+  cat <<'HELP'
+NAME
+  bin/win-open-url -- open a URL in the operator's live Windows default browser from WSL.
+
+usage: bin/win-open-url <url>
+       bin/win-open-url --help
+
+WHAT/WHEN
+  Opens the given URL in whatever browser the operator has set as their Windows default, via
+  ShellExecute. Use it any time a human -- not an agent -- needs to see a page in their own
+  browser; never use it for browser automation.
+
+safety rules:
+  - The URL is escaped before it ever reaches PowerShell.
+  - A scheme-less or unregistered-scheme URL is rejected before PowerShell is invoked.
+  - This tool never launches a specific hardcoded browser -- it always delegates to whatever
+    the operator has configured as their default handler.
+  - [RISK] The URL is echoed verbatim in the JSON envelope on stdout, and it may itself carry a
+    secret (a token or code in its query string). Callers that log this tool's stdout elsewhere
+    should treat it accordingly.
+
+exit codes:
+  0   opened, reason "ok"
+  64  usage error -- missing/extra args, no scheme, an unregistered scheme, a reserved-token
+      collision in the URL, or url_too_long (over 32046 characters)
+  69  missing prerequisite -- no PowerShell host or Windows drive discoverable, WSL
+      host-interop denied, or no_default_browser (http/https has no registered handler)
+  74  internal -- an invalid wrapper envelope, an ambiguous registry-check result, or the
+      launch itself failing
+
+examples:
+  bin/win-open-url 'https://example.com'
+      opens in the operator's default browser
+  bin/win-open-url 'zzznotascheme://x'
+      exits 64, nothing opened
+HELP
+}
+
+# ps_quote_escape TEXT: doubles every character PowerShell accepts as a single-quote delimiter
+# (ASCII ' and U+2018, U+2019, U+201A, U+201B) and leaves the result in ps_escaped, for use
+# inside '...'. Byte escapes, so it also works in a C locale.
+ps_escaped=
+ps_quote_escape() {
+  local out=$1 quote
+  for quote in "'" $'\xe2\x80\x98' $'\xe2\x80\x99' $'\xe2\x80\x9a' $'\xe2\x80\x9b'; do
+    out=${out//"$quote"/"$quote$quote"}
+  done
+  ps_escaped=$out
+}
+
+fail_prerequisite() {
+  local detail=$1
+  /usr/bin/jq -cn --arg url "$url" --arg detail "$detail" \
+    '{opened:false,reason:"missing_prerequisite",url:$url,detail:$detail}'
+  exit 69
+}
+
+# emit_failure REASON [DETAIL]
+# Emits the standard failure envelope in the fixed field-order convention (opened, reason, url,
+# detail) via jq -cn with explicit --arg construction -- never string concatenation. DETAIL is
+# included only when non-empty, matching the documented subset of reasons that carry one
+# (missing_prerequisite, wrapper_envelope_invalid, registry_check_invalid, launch_failed,
+# no_default_browser, url_too_long).
+emit_failure() {
+  local reason=$1
+  local detail=${2:-}
+  if [[ -n "$detail" ]]; then
+    /usr/bin/jq -cn --arg url "$url" --arg reason "$reason" --arg detail "$detail" \
+      '{opened:false,reason:$reason,url:$url,detail:$detail}'
+  else
+    /usr/bin/jq -cn --arg url "$url" --arg reason "$reason" \
+      '{opened:false,reason:$reason,url:$url}'
+  fi
+}
+
+# splice_literal HAYSTACK NEEDLE REPLACEMENT
+# Copied verbatim from bin/win-launch (unmodified -- it is generic). Replaces every occurrence of
+# NEEDLE in HAYSTACK with REPLACEMENT, treating REPLACEMENT as literal text, and leaves the result
+# in the global splice_result. Required (not the simpler ${tmpl//TOKEN/value} form) because bash
+# 5.2's patsub_replacement makes an unescaped `&` in the REPLACEMENT text of that form expand to
+# the matched pattern -- and a URL is not excluded from `&`, so it sits squarely in that silent
+# corruption class (an OAuth authorize URL is `&`-delimited essentially always). See
+# bin/win-launch's own comment on this function for the full measured rationale.
+splice_result=
+splice_literal() {
+  local hay=$1
+  local needle=$2
+  local repl=$3
+  local out=''
+
+  while [[ "$hay" == *"$needle"* ]]; do
+    out+=${hay%%"$needle"*}$repl
+    hay=${hay#*"$needle"}
+  done
+
+  splice_result="$out$hay"
+}
+
+# --help/-h takes priority over every other check -- exact-literal-token match only, never a
+# prefix (so --h/--help-me fall through to normal usage validation, never silently matching), and
+# checked before argument-count validation so trailing garbage after --help still prints help.
+if [[ "${1-}" == '--help' || "${1-}" == '-h' ]]; then
+  show_help
+  exit 0
+fi
+
+if (( $# == 0 )); then
+  usage
+  /usr/bin/jq -cn '{opened:false,reason:"usage"}'
+  exit 64
+fi
+
+if (( $# > 1 )); then
+  usage
+  /usr/bin/jq -cn '{opened:false,reason:"usage"}'
+  exit 64
+fi
+
+url=$1
+
+# ---------------------------------------------------------------------------------------------
+# Bare-path normalization. Runs before the scheme-presence check below, so a bare filesystem path
+# never reaches the no_scheme/unregistered_scheme machinery -- once normalized, $url is
+# reassigned to the resulting file:// URL and every check from here on (scheme presence,
+# registry, launch) runs on it exactly as if that URL had been passed directly. Only two shapes
+# qualify -- both structurally unambiguous, unlike a bare host-relative string such as
+# "wsl.localhost/Ubuntu/..." (no leading `/`, no drive letter), which is deliberately left
+# untouched and falls through to the ordinary no_scheme rejection:
+#   - Linux-absolute (starts with `/`, e.g. /mnt/c/... or /home/...): translated via the real
+#     `wslpath -w` -- WSL's own canonical path translator, never hand-rolled -- to a Windows-style
+#     path.
+#   - Windows-native (`<letter>:\` or `<letter>:/`): normalized directly; running it through
+#     wslpath -w would misinterpret it as a Linux-side path.
+# Both branches then normalize backslashes to forward slashes and prepend `file:///`. The
+# backslash->forward-slash substitution's replacement text is a literal `/` (no `&`), so it is
+# unaffected by the `patsub_replacement` concern documented at the top of this file.
+bare_path_normalized=false
+if [[ "$url" == /* ]]; then
+  wslpath_bin='/usr/bin/wslpath'
+  [[ -x "$wslpath_bin" ]] || fail_prerequisite "required executable is missing or unusable: $wslpath_bin"
+  wslpath_stderr_file=$(mktemp) || fail_prerequisite 'mktemp failed while preparing the wslpath translation'
+  win_style=$("$wslpath_bin" -w "$url" 2>"$wslpath_stderr_file")
+  wslpath_status=$?
+  wslpath_err=$(cat -- "$wslpath_stderr_file" 2>/dev/null)
+  rm -f -- "$wslpath_stderr_file"
+  if (( wslpath_status != 0 )) || [[ -z "$win_style" ]]; then
+    fail_prerequisite "wslpath -w failed to translate '$url' (exit=$wslpath_status): $wslpath_err"
+  fi
+  url="file:///${win_style//\\//}"
+  bare_path_normalized=true
+elif [[ "$url" =~ ^[A-Za-z]:[\\/] ]]; then
+  url="file:///${url//\\//}"
+  bare_path_normalized=true
+fi
+readonly bare_path_normalized
+
+# RFC-3986-shaped scheme-presence check. A bare colon prefix (empty scheme, e.g. `:foo`) fails
+# this regex identically to a fully scheme-less string, since [A-Za-z] requires at least one
+# leading letter before the colon.
+if [[ ! "$url" =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]]; then
+  emit_failure 'no_scheme'
+  exit 64
+fi
+
+scheme=${url%%:*}
+
+# The Windows command line is capped (~32k), and ~32,046 characters is the longest URL measured to
+# arrive byte-exact. Measured after quote doubling; rejected before PowerShell runs.
+ps_quote_escape "$url"
+quoted_url=$ps_escaped
+if (( ${#quoted_url} > 32046 )); then
+  emit_failure 'url_too_long' "${#quoted_url} characters exceeds the ~32046 usable on a Windows command line; shorten the URL or hand over a file"
+  exit 64
+fi
+
+script_dir=$(
+  CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P
+) || {
+  fail_prerequisite 'could not resolve script directory'
+}
+readonly script_dir
+
+# Test-only override seam: unset by default, so every real invocation resolves the real sibling
+# script exactly as before.
+win_pwsh="${WIN_OPEN_URL_PWSH_OVERRIDE:-$script_dir/win-pwsh}"
+readonly win_pwsh
+
+for required_path in \
+  "$win_pwsh" \
+  /usr/bin/jq \
+  /usr/bin/awk
+do
+  [[ -x "$required_path" ]] || fail_prerequisite "required executable is missing or unusable: $required_path"
+done
+
+# Live discovery of the Windows system drive letter -- never hardcode /mnt/c or
+# C:. Test-only override seam for the /proc/mounts-shaped source.
+mounts_source="${WIN_OPEN_URL_PROC_MOUNTS_OVERRIDE:-/proc/mounts}"
+
+# Probe order under each discovered mount, relative to the mount point. Only the LAST candidate
+# (Windows PowerShell 5.1, in-box on every supported Windows) sets system_drive -- it doubles as
+# the PowerShell-presence signal precisely because it is guaranteed present, unlike pwsh 7
+# which may not be installed. The earlier candidates are still probed in order (per this script's
+# documented discovery contract) even though only the last is behaviorally load-bearing here.
+pwsh_probe_candidates=(
+  'Program Files/PowerShell/7/pwsh.exe'
+  'Program Files/PowerShell/7-preview/pwsh.exe'
+  'Program Files/PowerShell/6/pwsh.exe'
+  'Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
+)
+readonly pwsh_probe_candidates
+readonly pwsh_51_anchor='Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
+
+system_drive=''
+while IFS=$'\t' read -r mountpoint drive; do
+  [[ -n "$mountpoint" && -n "$drive" ]] || continue
+  for candidate in "${pwsh_probe_candidates[@]}"; do
+    # -s: exists AND nonzero size -- skips 0-byte App-Execution-Alias reparse points.
+    if [[ -s "$mountpoint/$candidate" && "$candidate" == "$pwsh_51_anchor" ]]; then
+      system_drive=$drive
+      break 2
+    fi
+  done
+done < <(/usr/bin/awk '($3=="drvfs" || $3=="9p" || $3=="virtiofs") {
+       mp=$2; d="";
+       if (match($4, /path=[A-Za-z]:/)) d = substr($4, RSTART+5, 1);
+       else if ($1 ~ /^[A-Za-z]:$/)     d = substr($1, 1, 1);
+       if (d != "") print mp "\t" d
+     }' "$mounts_source")
+
+if [[ -z "$system_drive" ]]; then
+  fail_prerequisite 'no Windows system drive discoverable via /proc/mounts'
+fi
+readonly system_drive
+
+# ---------------------------------------------------------------------------------------------
+# Round trip #1: scheme-registration gate. Registry-based, never
+# AssocQueryString (which false-rejects packaged-app handlers like mailto:).
+# ---------------------------------------------------------------------------------------------
+
+read -r -d '' powershell_check <<'POWERSHELL' || :
+$ErrorActionPreference = 'Stop'
+$r = 'Registry::HKEY_CLASSES_ROOT\__WOU_SCHEME__'; (Test-Path $r) -and ((Get-Item $r).GetValueNames() -contains 'URL Protocol')
+POWERSHELL
+readonly powershell_check
+
+# Safe as the simple ${tmpl//TOKEN/value} form -- the scheme-presence regex above mathematically
+# excludes `&` from ever appearing in an extracted scheme value.
+check_script=${powershell_check//__WOU_SCHEME__/$scheme}
+
+check_envelope=$("$win_pwsh" -Command "$check_script")
+wrapper_status=$?
+if [ "$wrapper_status" -ne 0 ]; then
+  emit_failure 'wrapper_envelope_invalid' "bin/win-pwsh wrapper invocation failed (scheme check) exit=$wrapper_status"
+  exit 74
+fi
+
+if ! /usr/bin/jq -e \
+    'type == "object" and
+     (keys | sort == ["exit_code","stderr","stdout"]) and
+     (.exit_code | type == "number") and
+     (.stdout | type == "string") and
+     (.stderr | type == "string")' \
+    <<<"$check_envelope" >/dev/null
+then
+  emit_failure 'wrapper_envelope_invalid' \
+    "the bin/win-pwsh wrapper's output did not match the documented three-key JSON envelope (scheme check)"
+  exit 74
+fi
+
+check_envelope_stderr=$(/usr/bin/jq -r '.stderr' <<<"$check_envelope")
+if /usr/bin/grep -Fq 'UtilBindVsockAnyPort' <<<"$check_envelope_stderr" &&
+   /usr/bin/grep -Fq 'socket failed 1' <<<"$check_envelope_stderr"
+then
+  emit_failure 'host_interop_denied'
+  exit 69
+fi
+
+check_exit_code=$(/usr/bin/jq -r '.exit_code' <<<"$check_envelope")
+check_stdout=$(/usr/bin/jq -r '.stdout' <<<"$check_envelope" | tr -d '[:space:]')
+
+# Fail closed on anything that is not an unambiguous True/False (empty stdout, malformed
+# content, or a nonzero round-trip exit_code) -- never treat an ambiguous result as registered.
+if [[ "$check_exit_code" == '0' && "$check_stdout" == 'True' ]]; then
+  registered=true
+elif [[ "$check_exit_code" == '0' && "$check_stdout" == 'False' ]]; then
+  registered=false
+else
+  registry_detail="registry-check round trip returned an ambiguous result (exit_code=${check_exit_code} stdout=${check_stdout:0:200} stderr=${check_envelope_stderr:0:200})"
+  emit_failure 'registry_check_invalid' "$registry_detail"
+  exit 74
+fi
+
+if [[ "$registered" == false ]]; then
+  if [[ "${scheme,,}" == https || "${scheme,,}" == http ]]; then
+    emit_failure 'no_default_browser' \
+      "scheme '$scheme' has no registered Windows handler: set a default browser in Settings > Apps > Default apps, or install one"
+    exit 69
+  fi
+  emit_failure 'unregistered_scheme'
+  exit 64
+fi
+
+# ---------------------------------------------------------------------------------------------
+# Escape + launch. Working directory lives on the cmdlet
+# (Start-Process -WorkingDirectory), never bin/win-pwsh's own host-CLI parameter (which is a
+# silent no-op on Windows PowerShell 5.1 -- 5.1 ACCEPTS -WorkingDirectory and ignores it, giving
+# no signal at all -- and is rejected outright if passed as a flag to win-pwsh). Full measured
+# account: docs/invoke-windows-powershell.md.
+# ---------------------------------------------------------------------------------------------
+
+escaped_url=$quoted_url
+
+# Sentinel-collision guard. The PowerShell template is composed by splicing caller data over the
+# two reserved placeholder tokens, so a URL that itself contains one of those tokens would corrupt
+# the composed script. Runs after the (read-only) scheme-registration round trip but before the
+# (destructive) escape-and-launch round trip -- fail loud instead of silently corrupting, and
+# never launch anything for reserved-token-colliding input.
+if [[ "$escaped_url" == *"$WOU_URL_TOKEN"* || "$escaped_url" == *"$WOU_DRIVE_TOKEN"* ]]; then
+  emit_failure 'sentinel_token_collision'
+  exit 64
+fi
+
+read -r -d '' powershell_launch <<'POWERSHELL' || :
+$ErrorActionPreference = 'Stop'; Start-Process -FilePath '__WOU_URL__' -WorkingDirectory '__WOU_DRIVE__:\'; exit 0
+POWERSHELL
+readonly powershell_launch
+
+# URL first, then drive -- matching bin/win-launch's own target-then-args splice order. Both go
+# through splice_literal so neither substitution can be rewritten by patsub_replacement.
+splice_literal "$powershell_launch" "$WOU_URL_TOKEN" "$escaped_url"
+launch_script=$splice_result
+splice_literal "$launch_script" "$WOU_DRIVE_TOKEN" "$system_drive"
+launch_script=$splice_result
+
+launch_envelope=$("$win_pwsh" -Command "$launch_script")
+wrapper_status=$?
+if [ "$wrapper_status" -ne 0 ]; then
+  emit_failure 'wrapper_envelope_invalid' "bin/win-pwsh wrapper invocation failed (launch) exit=$wrapper_status"
+  exit 74
+fi
+
+if ! /usr/bin/jq -e \
+    'type == "object" and
+     (keys | sort == ["exit_code","stderr","stdout"]) and
+     (.exit_code | type == "number") and
+     (.stdout | type == "string") and
+     (.stderr | type == "string")' \
+    <<<"$launch_envelope" >/dev/null
+then
+  emit_failure 'wrapper_envelope_invalid' \
+    "the bin/win-pwsh wrapper's output did not match the documented three-key JSON envelope (launch)"
+  exit 74
+fi
+
+launch_envelope_stderr=$(/usr/bin/jq -r '.stderr' <<<"$launch_envelope")
+if /usr/bin/grep -Fq 'UtilBindVsockAnyPort' <<<"$launch_envelope_stderr" &&
+   /usr/bin/grep -Fq 'socket failed 1' <<<"$launch_envelope_stderr"
+then
+  emit_failure 'host_interop_denied'
+  exit 69
+fi
+
+child_exit=$(/usr/bin/jq -r '.exit_code' <<<"$launch_envelope")
+
+# String comparison, as for the scheme check: (( )) errors on a non-integer and would fall through
+# to opened:true.
+if [[ "$child_exit" != 0 ]]; then
+  launch_detail=$(/usr/bin/jq -r '.stderr | gsub("[\\r\\n]+$"; "")' <<<"$launch_envelope")
+  emit_failure 'launch_failed' "$launch_detail"
+  exit 74
+fi
+
+if [[ "$bare_path_normalized" == true ]]; then
+  /usr/bin/jq -cn --arg url "$url" '{opened:true,reason:"path_normalized",url:$url}'
+else
+  /usr/bin/jq -cn --arg url "$url" '{opened:true,reason:"ok",url:$url}'
+fi
+exit 0

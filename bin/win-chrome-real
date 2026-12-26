@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# win-chrome-real -- reach the operator's REAL Windows Chrome (their signed-in default profile) over CDP.
+# Sibling of win-chrome-ensure (`scrap` mode: disposable automation profile). Emits one JSON envelope:
+#   {"ready":true,"mode":"real","ws_url":"ws://<nat-host>:<port>/devtools/browser/<uuid>","action":"reused|launched"}
+#   {"ready":false,"reason":"..."}   (exit nonzero)
+# Prerequisites (operator, one-time): chrome://inspect/#remote-debugging ticked, and
+# scripts/setup-windows-chrome-real-portproxy.ps1 run elevated (NAT only). Never passes --remote-debugging-port and never
+# kills Chrome: that flag on the default profile silently blocks the toggle, and the browser is the operator's.
+# Chrome has no /json/version in this mode; the ws path changes per launch, so it is read from
+# DevToolsActivePort every call. Full doctrine: docs/drive-windows-chrome-real.md.
+set -u
+for arg in "$@"; do [[ $arg == --help || $arg == -h ]] && { printf 'Usage: bin/win-chrome-real [--no-launch]\nWebSocket URL of the operator'\''s real Chrome as one JSON line. See docs/drive-windows-chrome-real.md.\nexit: 0 ready, 5 not ready (see reason), 64 usage, 69 prerequisite\n'; exit 0; }; done
+exec </dev/null   # powershell.exe interop children would otherwise swallow the MCP client's stdin
+here=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd -P) || exit 69
+no_launch=0
+case "${1-}" in
+  '') ;;
+  --no-launch) no_launch=1 ;;
+  *) printf 'Usage: bin/win-chrome-real [--no-launch]\n' >&2; exit 64 ;;
+esac
+fail() { jq -cn --arg r "$1" '{ready:false,reason:$r}'; [[ -n ${2-} ]] && printf 'bin/win-chrome-real: %s\n' "$2" >&2; exit "${3:-5}"; }
+
+resolved=$("$here/resolve-windows-host" </dev/null)
+host=$(jq -r '.windows_target // empty' <<<"$resolved")
+mode=$(jq -r '.networking_mode // empty' <<<"$resolved")
+[[ -n $host ]] || fail host_resolution_failed "could not resolve the Windows host"
+
+apf=${WIN_CHROME_REAL_APF-}
+if [[ -z $apf ]]; then
+  lad=$("$here/win-pwsh" -Command '$env:LOCALAPPDATA' | jq -r .stdout | tr -d '\r\n')
+  [[ -n $lad ]] || fail localappdata_unresolved "could not read %LOCALAPPDATA%"
+  apf="$(wslpath -u "$lad")/Google/Chrome/User Data/DevToolsActivePort"
+fi
+
+read_endpoint() { [[ -s $apf ]] && { port=$(sed -n 1p "$apf" | tr -d '\r\n '); path=$(sed -n 2p "$apf" | tr -d '\r\n '); [[ $port =~ ^[0-9]+$ && $path == /devtools/* ]]; }; }
+
+action=reused
+if ! read_endpoint; then
+  (( no_launch )) && fail no_devtools_active_port "no DevToolsActivePort: Chrome is closed or remote debugging is not ticked at chrome://inspect/#remote-debugging"
+  # A default-profile Chrome already running without the server cannot be fixed by launching another: refuse, never kill.
+  running=$("$here/win-pwsh" -Command 'Get-CimInstance Win32_Process | ? { $_.Name -eq "chrome.exe" -and $_.CommandLine -notmatch "--type=|--user-data-dir" } | Measure-Object | % Count' | jq -r .stdout | tr -d '\r\n')
+  [[ $running == 0 ]] || fail chrome_running_without_debug "operator's Chrome is open but its debug server is off: tick chrome://inspect/#remote-debugging, and relaunch Chrome without --remote-debugging-port"
+  # 9>&- 200>&-: the interop relay for chrome.exe lives as long as Chrome does and would otherwise keep any inherited
+  # flock fd open -- fd 9 is win-chrome-real-hold's per-project lock, 200 is win-chrome-ensure's mutex -- so the next caller would block on a dead launcher.
+  "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe" --restore-last-session >/dev/null 2>&1 9>&- 200>&- &
+  disown
+  for _ in $(seq 1 60); do read_endpoint && break; sleep 0.5; done
+  read_endpoint || fail launch_timeout "launched Chrome but no DevToolsActivePort appeared (is remote debugging ticked?)"
+  action=launched
+fi
+
+# Mirrored mode has no bridge to repair: an unreachable port means Chrome is not serving (stale DevToolsActivePort).
+timeout 3 bash -c "exec 3<>/dev/tcp/$host/$port" 2>/dev/null \
+  || { [[ $mode == mirrored ]] && fail chrome_not_serving "nothing answers $host:$port: Chrome is closed or remote debugging is off (stale DevToolsActivePort). Start Chrome and tick chrome://inspect/#remote-debugging"; false; } \
+  || fail bridge_unreachable "Chrome is serving on Windows loopback:$port but WSL cannot reach $host:$port -- run scripts/setup-windows-chrome-real-portproxy.ps1 elevated"
+
+# The check above only proves the portproxy accepts: it listens on the WSL gateway whether or not Chrome is up, and a stale
+# DevToolsActivePort survives Chrome closing. So ask Windows itself whether 127.0.0.1:$port is open. Only a TCP connect is made;
+# no bytes are sent, because Chrome's remote-debugging server prompts the operator per connection that speaks to it.
+# shellcheck disable=SC2016  # the single-quoted text is PowerShell source; $port is spliced in on purpose
+serving=$("$here/win-pwsh" -Command '$c = New-Object Net.Sockets.TcpClient; try { $iar = $c.BeginConnect("127.0.0.1", '"$port"', $null, $null); if ($iar.AsyncWaitHandle.WaitOne(1500)) { $c.EndConnect($iar); "open" } else { "closed" } } catch { "closed" } finally { $c.Close() }' </dev/null | jq -r '.stdout // empty' | tr -d '\r\n ')
+[[ $serving == open ]] \
+  || fail chrome_not_serving "nothing serves Windows 127.0.0.1:$port (stale DevToolsActivePort? Chrome closed or remote debugging off); the portproxy at $host:$port accepts regardless" 5
+
+jq -cn --arg u "ws://$host:$port$path" --arg a "$action" '{ready:true,mode:"real",ws_url:$u,action:$a}'

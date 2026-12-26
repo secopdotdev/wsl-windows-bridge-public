@@ -1,0 +1,16 @@
+{
+  "name": "wsl-windows-bridge",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "prepare": "bash tools/link-stable-path.sh"
+  },
+  "dependencies": {
+    "playwright-core": "^1.62.1",
+    "ws": "8.23.4"
+  }
+}

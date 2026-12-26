@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+
+set -u
+
+usage() {
+  printf 'Usage: bin/win-open-trigger-server\n' >&2
+  printf '       bin/win-open-trigger-server --help\n' >&2
+}
+
+show_help() {
+  cat <<'HELP'
+NAME
+  bin/win-open-trigger-server -- loopback HTTP trigger for bin/win-open-url.
+
+usage: bin/win-open-trigger-server
+       bin/win-open-trigger-server --help
+
+WHAT/WHEN
+  Runs a persistent HTTP listener on 127.0.0.1 port 8767 (override with the
+  WIN_OPEN_TRIGGER_PORT environment variable) exposing:
+    GET /health        -> JSON health envelope: 200 when the listener is up AND its Windows
+                          interop precondition holds, 503 when $WSL_INTEROP is unset or is not
+                          a live socket (in which case every open would fail two hops down in
+                          bin/win-pwsh with exit 69). Read by tools/check-win-open-trigger-health.sh.
+    GET /open?u=<url>  -> validates <url> against a strict allowlist, shells out to
+                          bin/win-open-url, returns a small self-describing HTML page. Never
+                          redirects -- a 3xx would just hand the browser a fresh link to
+                          dispatch, reintroducing the exact scheme-dispatch problem this exists
+                          to route around.
+  Exists because a clickable file:// link is unreliable-to-broken across common renderers
+  (Windows Terminal, VS Code Remote-WSL, Claude Code desktop), while
+  a plain http:// link is reliably click-dispatched everywhere. A click here becomes a normal
+  HTTP GET; the real ShellExecute-backed open happens server-side, fully decoupled from any
+  terminal's own hyperlink scheme handling.
+
+  Intended to run under systemd --user (see systemd/win-open-trigger.service) -- run in a plain
+  foreground shell only for local testing.
+
+safety rules:
+  - Binds 127.0.0.1 only, never 0.0.0.0 -- this is a same-host trigger, not a network service.
+  - The `u` query parameter is validated against a strict allowlist before being passed to
+    bin/win-open-url -- anything else is rejected with 400, never guessed at.
+  - A click never runs a program: a local target must be an existing folder or document or media
+    file (.txt .md .pdf .png .html .docx ...). Links are followed first, and the real file is what
+    is checked and opened. Programs, scripts, shortcuts, other types and missing files get 400, as
+    do real paths containing %, # or ?.
+  - bin/win-open-url is invoked via an argv array (child_process.execFile), never a shell string
+    -- no target can inject a second command.
+  - /open additionally refuses any request that does not look like a direct loopback call: the
+    Host header must be a loopback name on this port (this is what defeats DNS rebinding), a
+    present Sec-Fetch-Site must be `none` or `same-origin`, and a present Origin must be `null`.
+    A browser subresource request from a page the operator merely visited is refused with 403.
+    This stops browsers, not arbitrary local code -- a local process running as this user can
+    still call the endpoint directly.
+
+exit codes:
+  0   clean shutdown (SIGINT/SIGTERM)
+  1   startup failure (port already bound, node missing, bin/win-open-url missing/unusable)
+  64  usage error -- any argument other than --help/-h
+HELP
+}
+
+if [[ "${1-}" == '--help' || "${1-}" == '-h' ]]; then
+  show_help
+  exit 0
+fi
+
+if (( $# > 0 )); then
+  usage
+  exit 64
+fi
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || {
+  printf 'win-open-trigger-server: could not resolve script directory\n' >&2
+  exit 1
+}
+readonly script_dir
+
+node_bin=$(command -v node) || {
+  printf 'win-open-trigger-server: required executable is missing or unusable: node\n' >&2
+  exit 1
+}
+readonly node_bin
+
+exec "$node_bin" "$script_dir/../scripts/win-open-trigger-server.mjs"

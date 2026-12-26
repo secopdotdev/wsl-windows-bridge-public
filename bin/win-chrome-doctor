@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Read-only report of where the automation Chrome's windows are: "launched" is not "visible" (docs/chrome-window-visibility.md).
+# It only asks Windows (Win32 through bin/win-pwsh): no CDP connection, nothing launched, moved or killed, and it never calls
+# bin/win-chrome-ensure, whose ownerless-instance sweep kills Chrome.
+# WIN_CHROME_DOCTOR_PROFILE reports another profile (a throwaway from bin/win-chrome-signin) instead of the shared automation one.
+set -u
+set -o pipefail
+
+for arg in "$@"; do [[ $arg == --help || $arg == -h ]] && { printf 'Usage: bin/win-chrome-doctor\nOne JSON object: {ok,reason,monitors,windows:[{pid,bounds,state,monitor,slot,inside_monitor,in_slot}]}. Read-only.\nexit: 0 every window is wholly inside one monitor and in a slot, 4 no window found, 5 a window is off-screen or out of slot, 64 usage, 69 prerequisite or Windows query failed\n'; exit 0; }; done
+
+fail() {   # $1 reason, $2 message, $3 exit status
+  printf '{"ok":false,"reason":"%s"}\n' "$1"
+  printf 'bin/win-chrome-doctor: %s\n' "$2" >&2
+  exit "$3"
+}
+
+(( $# == 0 )) || fail usage 'takes no arguments' 64
+profile=${WIN_CHROME_DOCTOR_PROFILE:-'C:\tmp\playwright-chrome-profile'}
+# the path goes into PowerShell text, so only plain characters are allowed
+plain_path='^[A-Za-z]:\\[A-Za-z0-9_.\\-]+$'
+[[ $profile =~ $plain_path ]] || fail usage 'WIN_CHROME_DOCTOR_PROFILE must be a plain Windows path' 64
+
+repo=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd -P) || fail prerequisite 'could not resolve the repo' 69
+command -v node >/dev/null && [[ -x /usr/bin/jq && -x $repo/bin/win-pwsh ]] || fail prerequisite 'node, jq and bin/win-pwsh are needed' 69
+
+query() {   # $1 = PowerShell text; prints its stdout
+  local envelope
+  envelope=$("$repo/bin/win-pwsh" -Command "$1" </dev/null) || return 1
+  /usr/bin/jq -er 'select(.exit_code == 0) | .stdout' <<<"$envelope"
+}
+
+monitors=$(query "$(<"$repo/tools/win-monitors.ps1")") || fail query_failed 'could not list the monitors (is WSL_INTEROP set?)' 69
+windows_script=$(<"$repo/tools/win-chrome-profile-windows.ps1")
+windows=$(query "${windows_script//__PROFILE__/"$profile"}") || fail query_failed 'could not list the Chrome windows' 69
+input=$(/usr/bin/jq -cn --argjson m "$monitors" --argjson w "$windows" '{monitors:$m,windows:$w}' 2>/dev/null) ||
+  fail query_failed 'Windows answered something that is not JSON' 69
+
+report=$(node "$repo/tools/chrome-doctor.mjs" report <<<"$input")
+status=$?
+case $status in
+  0|4|5) printf '%s\n' "$report"; exit "$status" ;;
+  *) fail query_failed 'could not read the monitor and window lists' 69 ;;
+esac

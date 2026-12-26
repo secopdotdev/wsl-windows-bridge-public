@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+#
+# Start one throwaway Windows Chrome for a helper program that drives an interactive
+# website sign-in. Usage:
+#
+#   bin/win-chrome-signin --profile-dir 'C:\tmp\gg-signin-<16 hex>'
+#
+# Chrome gets its own fresh profile and --remote-debugging-port=0, so it picks a free port and
+# writes it to <profile>/DevToolsActivePort, which the caller polls. This script never reads,
+# reuses or kills any other Chrome, and only accepts a profile folder of the helper's own shape.
+set -u
+set -o pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: bin/win-chrome-signin --profile-dir 'C:\tmp\gg-signin-<16 hex>'
+Starts a throwaway Windows Chrome on a fresh profile; its debugging port is written to <profile>/DevToolsActivePort.
+Exit: 0 started, 64 usage or refused profile, 69 Chrome not found. See docs/sign-in-chrome.md.
+USAGE
+}
+for arg in "$@"; do [[ $arg == --help || $arg == -h ]] && { usage; exit 0; }; done
+
+profile_dir=''
+while (( $# > 0 )); do
+  case "$1" in
+    --profile-dir) profile_dir=${2-}; shift 2 || { usage >&2; exit 64; } ;;
+    *) usage >&2; exit 64 ;;
+  esac
+done
+
+if [[ ! $profile_dir =~ ^[Cc]:\\tmp\\gg-signin-[0-9a-f]{16}$ ]]; then
+  printf 'bin/win-chrome-signin: --profile-dir must be C:\\tmp\\gg-signin-<16 lowercase hex>\n' >&2
+  usage >&2
+  exit 64
+fi
+
+# WIN_CHROME_SIGNIN_CHROME_EXE: override for headless tests; unset in normal use.
+readonly CHROME_EXE="${WIN_CHROME_SIGNIN_CHROME_EXE:-/mnt/c/Program Files/Google/Chrome/Application/chrome.exe}"
+[[ -x $CHROME_EXE ]] || { printf 'bin/win-chrome-signin: Chrome not found at %s\n' "$CHROME_EXE" >&2; exit 69; }
+
+# Same anti-throttling switches as win-chrome-ensure: the caller attaches over CDP, which forfeits
+# the switches a Playwright launch would apply. Inherited fds are closed so the interop relay
+# (alive as long as Chrome) holds no caller lock.
+exec </dev/null
+"$CHROME_EXE" \
+  --remote-debugging-port=0 \
+  --user-data-dir="$profile_dir" \
+  --no-first-run --no-default-browser-check \
+  --disable-background-timer-throttling \
+  --disable-backgrounding-occluded-windows \
+  --disable-renderer-backgrounding \
+  about:blank >/dev/null 2>&1 9>&- 200>&- &
+disown
+exit 0

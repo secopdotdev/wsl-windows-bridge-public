@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# onboard-browser — per-project opt-in to the Windows-host browser subagents. Zero standing cost: nothing global
+# is installed; the agents, and the one pointer line, live in the project only.
+#   scrap  throwaway Chrome (browser-playwright-sonnet + browser-cdp-sonnet): no operator confirmation
+#   real   operator's signed-in Chrome (browser-real-playwright-sonnet): the operator approves Chrome's Allow once
+#          per project (bin/win-chrome-real-hold); this script only starts that wait when given --approve
+# Agent files carry this checkout's absolute wrapper paths (inline MCP servers get no env expansion), so they are
+# rendered here at runtime and added to the project's git exclude. Prints one JSON envelope on stdout.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
+TDIR="$REPO/tools/browser-scrap-agent"
+MARK_AG='installed-by: wsl-windows-bridge/bin/onboard-browser'
+MARK_MD='<!-- wsl-windows-bridge:onboard-browser -->'
+POINTER="Browser (Windows-host Chrome): to onboard this project run \`$SCRIPT_DIR/onboard-browser --mode scrap .\` (no approval needed) or \`--mode real .\` (the operator clicks Allow once); docs: $REPO/docs/onboard-browser.md $MARK_MD"
+declare -A WRAP=( [browser-playwright-sonnet]="$REPO/bin/playwright-mcp-windows" [browser-cdp-sonnet]="$REPO/bin/chrome-devtools-mcp-windows" )
+
+usage() {
+  cat <<U
+Usage: onboard-browser --mode scrap|real [--profile full|lite] [--allow-run-code] [--remove] [--pointer] [--approve] [--no-check] <project-dir>
+       onboard-browser --pointer-line
+
+  --mode scrap   install browser-playwright-sonnet + browser-cdp-sonnet into <project-dir>/.claude/agents/ (no approval)
+  --mode real    install browser-real-playwright-sonnet; Chrome's Allow prompt is answered once per project
+  --profile lite scrap only: install ONLY browser-playwright-sonnet with 12 tools (navigate, evaluate, screenshot, console, network,
+                 click, fill_form, press_key, wait_for, resize, emulate_media, tabs): enough to read, screenshot and check layout/dark mode
+                 of a local web app. Default is full (every Playwright tool except run_code_unsafe, plus the CDP agent).
+  --allow-run-code  scrap only, Playwright agent: also allow browser_run_code_unsafe. It runs arbitrary Node in the WSL user process
+                 (files, env secrets, network, child_process, raw CDP), ending the no-shell guarantee. Off by default; never for real mode.
+  --approve      (real) start the per-project hold now and wait up to 120 s for the operator to click Allow
+  --pointer      append the one-line onboarding pointer to the project's CLAUDE.md (--remove deletes it)
+  --pointer-line print that line and exit (paste it into any CLAUDE.md)
+  --remove       remove what --mode installed (real also drops the held approval)
+After installing, start a new Claude Code session in <project-dir> and accept the folder-trust dialog:
+inline MCP servers in a project agent are skipped until that folder is trusted.
+U
+}
+die() { printf '{"ok":false,"error":%s}\n' "$(printf '%s' "$2" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"; exit "$1"; }
+
+MODE=""; PROFILE=full; RUNCODE=0; REMOVE=0; PTR=0; APPROVE=0; CHECK=1; PROJECT=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mode) [[ $# -ge 2 ]] || die 64 "--mode needs scrap|real"; MODE="$2"; shift ;;
+    --profile) [[ $# -ge 2 ]] || die 64 "--profile needs full|lite"; PROFILE="$2"; shift ;;
+    --allow-run-code) RUNCODE=1 ;;
+    --remove) REMOVE=1 ;;
+    --pointer) PTR=1 ;;
+    --approve) APPROVE=1 ;;
+    --no-check) CHECK=0 ;;
+    --pointer-line) printf '%s\n' "$POINTER"; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
+    -*) usage >&2; die 64 "unknown option $1" ;;
+    *) [[ -z "$PROJECT" ]] || die 64 "one project dir only"; PROJECT="$1" ;;
+  esac
+  shift
+done
+[[ -n "$PROJECT" ]] || { usage >&2; die 64 "project dir required"; }
+[[ -d "$PROJECT" ]] || die 66 "not a directory: $PROJECT"
+PROJECT="$(cd "$PROJECT" && pwd -P)"
+[[ "$MODE" == scrap || "$MODE" == real || ( -z "$MODE" && $PTR -eq 1 ) ]] || die 64 "--mode must be scrap or real"
+[[ $APPROVE -eq 0 || "$MODE" == real ]] || die 64 "--approve applies to --mode real only"
+[[ "$PROFILE" == full || "$PROFILE" == lite ]] || die 64 "--profile must be full or lite"
+[[ "$MODE" == scrap || ( $RUNCODE -eq 0 && "$PROFILE" == full ) ]] || die 64 "--profile and --allow-run-code apply to --mode scrap only (real mode never gets run_code)"
+[[ $RUNCODE -eq 0 || "$PROFILE" == full ]] || die 64 "--allow-run-code is not in the lite profile"
+
+EXCLUDE=""
+if git -C "$PROJECT" rev-parse --git-dir >/dev/null 2>&1; then
+  EXCLUDE="$(git -C "$PROJECT" rev-parse --path-format=absolute --git-path info/exclude)"
+fi
+claude_md() {
+  if [[ -f "$PROJECT/CLAUDE.md" ]]; then echo "$PROJECT/CLAUDE.md"
+  elif [[ -f "$PROJECT/.claude/CLAUDE.md" ]]; then echo "$PROJECT/.claude/CLAUDE.md"; fi
+}
+
+pointer=null
+do_pointer() {
+  local cm; cm="$(claude_md)"
+  if [[ $REMOVE -eq 1 ]]; then
+    if [[ -n "$cm" ]] && grep -qF -- "$MARK_MD" "$cm"; then
+      grep -vF -- "$MARK_MD" "$cm" > "$cm.tmp.$$" || true; cat -- "$cm.tmp.$$" > "$cm"; rm -f -- "$cm.tmp.$$"
+    fi
+    pointer=false
+  else
+    [[ -n "$cm" ]] || die 66 "no CLAUDE.md or .claude/CLAUDE.md in $PROJECT; agents installed, pointer not added"
+    grep -qF -- "$MARK_MD" "$cm" || printf '\n%s\n' "$POINTER" >> "$cm"
+    pointer=true
+  fi
+}
+
+installed='[]'
+if [[ "$MODE" == scrap ]]; then
+  [[ -d "$TDIR" ]] || die 70 "templates missing: $TDIR"
+  AGENTS=("${!WRAP[@]}"); [[ $PROFILE == lite && $REMOVE -eq 0 ]] && AGENTS=(browser-playwright-sonnet)
+  for n in "${AGENTS[@]}"; do
+    dest="$PROJECT/.claude/agents/$n.md"; line="/.claude/agents/$n.md"
+    if [[ $REMOVE -eq 1 ]]; then
+      if [[ -f "$dest" ]]; then grep -q -- "$MARK_AG" "$dest" || die 73 "$dest was not installed by this tool; not removing"; rm -- "$dest"; fi
+      if [[ -n "$EXCLUDE" && -f "$EXCLUDE" ]] && grep -qxF -- "$line" "$EXCLUDE"; then
+        grep -vxF -- "$line" "$EXCLUDE" > "$EXCLUDE.tmp.$$" || true; mv -- "$EXCLUDE.tmp.$$" "$EXCLUDE"
+      fi
+      continue
+    fi
+    w="${WRAP[$n]}"
+    [[ -x "$w" ]] || die 70 "wrapper not executable: $w"
+    [[ "$w" != *$'\n'* ]] || die 70 "wrapper path contains a newline"
+    rendered="$(PROFILE=$PROFILE RUNCODE=$RUNCODE NAME=$n python3 "$SCRIPT_DIR/../tools/browser-scrap-agent/render.py" "$TDIR/$n.md.tmpl" "$w")"
+    if [[ -f "$dest" && "$(cat -- "$dest")" != "$rendered" ]]; then die 73 "$dest exists and differs; run with --remove first (nothing overwritten)"; fi
+    mkdir -p -- "$PROJECT/.claude/agents"; printf '%s\n' "$rendered" > "$dest"
+    if [[ -n "$EXCLUDE" ]]; then
+      mkdir -p -- "$(dirname "$EXCLUDE")"; grep -qxF -- "$line" "$EXCLUDE" 2>/dev/null || printf '%s\n' "$line" >> "$EXCLUDE"
+    fi
+  done
+  [[ $PTR -eq 1 ]] && do_pointer
+  printf '{"ok":true,"mode":"scrap","profile":"%s","action":"%s","agents":[%s],"pointer":%s,"approval":"none needed","warning":%s,"next":"start a new Claude Code session in %s and accept the folder-trust dialog"}\n' \
+    "$PROFILE" "$([[ $REMOVE -eq 1 ]] && echo remove || echo install)" "$(printf '"%s",' "${AGENTS[@]}" | sed 's/,$//')" "$pointer" \
+    "$([[ $RUNCODE -eq 1 && $REMOVE -eq 0 ]] && echo '"browser_run_code_unsafe enabled: the agent can run arbitrary Node in the WSL user process (files, env secrets, network, child_process)"' || echo null)" "$PROJECT"
+elif [[ "$MODE" == real ]]; then
+  args=(); [[ $REMOVE -eq 1 ]] && args+=(--remove); [[ $APPROVE -eq 1 ]] && args+=(--approve); [[ $CHECK -eq 0 ]] && args+=(--no-check)
+  "$REPO/bin/install-browser-real-agent" "${args[@]}" "$PROJECT"
+  if [[ $PTR -eq 1 ]]; then do_pointer; printf '{"pointer":%s}\n' "$pointer"; fi
+else
+  do_pointer
+  printf '{"ok":true,"action":"%s","pointer":%s}\n' "$([[ $REMOVE -eq 1 ]] && echo remove || echo pointer)" "$pointer"
+fi

@@ -1,0 +1,435 @@
+#!/usr/bin/env bash
+#
+# Ensure a shared Windows-side Chrome instance is up on the automation CDP port/profile,
+# launching it if dead (reusing it if already live), and register the caller as one of its
+# current owners. This is the shared "ensure" primitive both the playwright-wsl and
+# chrome-devtools MCP bridge scripts call before handing off to their own MCP subprocess, and
+# that scripts/chrome-drive-demo.mjs calls directly for a standalone Playwright drive.
+#
+# Chrome is launched via direct WSL-interop exe invocation (no bin/win-pwsh round-trip needed
+# for the launch path itself) -- the exact pattern already proven in
+# bin/playwright-mcp-windows. bin/win-pwsh is used only when Chrome must be
+# launched: to list what is already on the profile, and to kill a launch that never came up.
+#
+# Refusals are one JSON line {ready:false,reason:...}: host_resolution_failed, flock_timeout (69),
+# process_query_failed (69), foreign_chrome_on_profile (a Chrome on the automation profile without
+# the automation port; never killed, close it by hand), timeout.
+#
+# Ownership is tracked via one marker file per owner PID under OWNERS_DIR -- bin/win-chrome-kill
+# and this script must agree on that directory's path and one-file-per-owner-PID format.
+#
+# A launch starts the window in slot 1 (docs/chrome-window-visibility.md) from the rectangle cached by the launch before it, and
+# then refreshes that cache detached: it never waits for Windows to say where the monitors are. Without a cache (first launch, no
+# portrait monitor) it launches without placement flags and the healer places the window.
+#
+# --relaunch is bin/win-chrome-watch's call for a Chrome that vanished under a live owner. It refuses (relaunch_refused) unless that
+# owner is still registered and bin/win-chrome-kill left no note, and (chrome_already_running) if the Chrome is in fact still there.
+# It never kills an existing Chrome and leaves the owner registry as it is. It checks again once Chrome is up: if a kill was noted
+# or no live owner is left by then, it undoes its own launch and refuses.
+set -u
+set -o pipefail
+
+usage() {
+  printf 'Usage: bin/win-chrome-ensure --owner-pid PID [--lock-timeout-seconds N] [--relaunch]\n' >&2
+}
+
+for arg in "$@"; do [[ $arg == --help || $arg == -h ]] && { usage 2>&1; printf 'exit: 0 ready, 5 not ready (see reason), 64 usage, 69 prerequisite, lock or process query, 74 internal\n'; exit 0; }; done
+
+fail_prerequisite() {
+  printf 'bin/win-chrome-ensure: required executable is missing or unusable: %s\n' "$1" >&2
+  exit 69
+}
+
+owner_pid=''
+lock_timeout_seconds=10
+relaunch=0
+
+while (( $# > 0 )); do
+  case "$1" in
+    --relaunch)
+      relaunch=1
+      shift
+      ;;
+    --owner-pid)
+      owner_pid=${2-}
+      shift 2 || { usage; exit 64; }
+      ;;
+    --lock-timeout-seconds)
+      lock_timeout_seconds=${2-}
+      shift 2 || { usage; exit 64; }
+      ;;
+    *)
+      usage
+      exit 64
+      ;;
+  esac
+done
+
+if [[ -z "$owner_pid" ]]; then
+  usage
+  exit 64
+fi
+
+if [[ ! "$lock_timeout_seconds" =~ ^[0-9]+$ || ${#lock_timeout_seconds} -gt 5 ]] ||
+   (( 10#$lock_timeout_seconds < 1 || 10#$lock_timeout_seconds > 3600 ))
+then
+  printf 'bin/win-chrome-ensure: --lock-timeout-seconds must be a decimal integer from 1 through 3600\n' >&2
+  usage
+  exit 64
+fi
+lock_timeout_seconds=$((10#$lock_timeout_seconds))
+readonly lock_timeout_seconds
+
+script_dir=$(
+  CDPATH= cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd -P
+) || {
+  printf 'bin/win-chrome-ensure: could not resolve script directory\n' >&2
+  exit 69
+}
+readonly script_dir
+readonly win_chrome_kill="$script_dir/win-chrome-kill"
+readonly win_pwsh="$script_dir/win-pwsh"
+# Test-only override seam: unset by default, so every real invocation resolves the real sibling
+# script exactly as before. tests/test-chrome-automation.sh's --resolver-failure mode sets this to
+# a stubbed resolver to simulate a resolution failure without touching the real binary or live
+# network state.
+resolve_windows_host="${WIN_CHROME_ENSURE_RESOLVE_WINDOWS_HOST_OVERRIDE:-$script_dir/resolve-windows-host}"
+readonly resolve_windows_host
+
+for required_path in \
+  /usr/bin/curl \
+  /usr/bin/jq \
+  /usr/bin/stat \
+  /usr/bin/date \
+  /usr/bin/basename \
+  /usr/bin/flock \
+  "$win_chrome_kill" \
+  "$win_pwsh" \
+  "$resolve_windows_host"
+do
+  [[ -x "$required_path" ]] || fail_prerequisite "$required_path"
+done
+
+if [[ ! "$owner_pid" =~ ^[0-9]+$ || ${#owner_pid} -gt 10 ]] ||
+   (( 10#$owner_pid < 1 || 10#$owner_pid > 2147483647 ))
+then
+  printf 'bin/win-chrome-ensure: --owner-pid must be a decimal integer from 1 through 2147483647\n' >&2
+  usage
+  exit 64
+fi
+owner_pid=$((10#$owner_pid))
+readonly owner_pid
+
+readonly CHROME_EXE="/mnt/c/Program Files/Google/Chrome/Application/chrome.exe"
+readonly CDP_PORT=19222
+
+windows_target=$("$resolve_windows_host" | /usr/bin/jq -r '.windows_target')
+resolve_status=$?
+windows_target_stripped="${windows_target//[[:space:]]/}"
+if (( resolve_status != 0 )) ||
+   [[ -z "$windows_target_stripped" || "$windows_target_stripped" == null ]]
+then
+  /usr/bin/jq -cn '{ready:false,reason:"host_resolution_failed"}'
+  printf 'bin/win-chrome-ensure: host resolution failed (resolver exit %s, windows_target=%q)\n' \
+    "$resolve_status" "$windows_target" >&2
+  exit 5
+fi
+readonly CDP_URL="http://${windows_target}:${CDP_PORT}"
+readonly PROFILE_DIR='C:\tmp\playwright-chrome-profile'
+readonly OWNERS_DIR=/tmp/wsl-windows-bridge-chrome-owners
+readonly LOCK_FILE=/tmp/wsl-windows-bridge-chrome-owners.lock
+readonly KILLED_NOTE="$OWNERS_DIR.killed"   # written by bin/win-chrome-kill: the Chrome was stopped on purpose
+readonly SLOT_CACHE="$OWNERS_DIR.slot1"     # "x y w h": slot 1 as of the last launch
+
+# STALE_SECONDS: an owner marker older than this is pruned even if kill -0 still reports the
+# PID alive (the PID-reuse edge case, where an unrelated process now holds that number). Three
+# hours is chosen to sit between two observed extremes: comfortably longer than a typical working
+# session, and far shorter than the case this ownership registry exists to prevent --
+# a single automation Chrome instance found still running ~18 hours after launch, having
+# accumulated 34 chrome.exe processes, because every session that drove it exited without killing
+# the tree and nothing owned teardown. See docs/kill-windows-chrome.md.
+readonly STALE_SECONDS=10800
+
+if ! mkdir -p "$OWNERS_DIR"; then
+  printf 'bin/win-chrome-ensure: could not create owners directory: %s\n' "$OWNERS_DIR" >&2
+  exit 74
+fi
+
+# Concurrency mutex: the staleness-sweep-through-registration critical
+# section below must run atomically with respect to any other concurrent bin/win-chrome-ensure
+# invocation -- otherwise two callers could both observe "owners dir empty + Chrome dead" and race
+# to launch two independent Chrome instances, or one caller's staleness-kill of an abandoned
+# instance could race against another caller's just-completed fresh registration. flock -w blocks
+# for up to lock_timeout_seconds; on timeout, fail closed (exit 69, matching this project's
+# existing "could not establish a required precondition" convention) rather than proceeding
+# unsynchronized.
+exec 200>"$LOCK_FILE" || {
+  printf 'bin/win-chrome-ensure: could not open lock file: %s\n' "$LOCK_FILE" >&2
+  exit 74
+}
+if ! /usr/bin/flock -w "$lock_timeout_seconds" 200; then
+  /usr/bin/jq -cn '{ready:false,reason:"flock_timeout"}'
+  printf 'bin/win-chrome-ensure: flock_timeout waiting %ss for %s\n' "$lock_timeout_seconds" "$LOCK_FILE" >&2
+  exit 69
+fi
+
+if (( relaunch )); then
+  # Checked under the lock, so a last-owner kill cannot slip in between. No sweep: this owner is alive and registered.
+  if [[ -e "$KILLED_NOTE" || ! -e "$OWNERS_DIR/$owner_pid" ]] || ! kill -0 "$owner_pid" 2>/dev/null; then
+    /usr/bin/jq -cn '{ready:false,reason:"relaunch_refused"}'
+    exit 5
+  fi
+else
+  # Staleness sweep, run BEFORE the reuse-vs-launch decision below: prune any marker
+  # whose owner PID no longer exists (dead-PID pruning), then any marker that has simply aged past
+  # STALE_SECONDS regardless of liveness (time-based fallback). This must run first so the
+  # ownerless-instance check right after it sees an accurate owner count.
+  now_epoch=$(/usr/bin/date +%s)
+  for marker in "$OWNERS_DIR"/*; do
+    [[ -e "$marker" ]] || continue
+    marker_pid=$(/usr/bin/basename -- "$marker")
+    [[ "$marker_pid" =~ ^[0-9]+$ ]] || continue
+
+    if ! kill -0 "$marker_pid" 2>/dev/null; then
+      rm -f -- "$marker"
+      continue
+    fi
+
+    marker_mtime=$(/usr/bin/stat -c %Y -- "$marker" 2>/dev/null) || continue
+    if (( now_epoch - marker_mtime > STALE_SECONDS )); then
+      rm -f -- "$marker"
+    fi
+  done
+
+  owners_remaining=0
+  for marker in "$OWNERS_DIR"/*; do
+    [[ -e "$marker" ]] || continue
+    owners_remaining=$((owners_remaining + 1))
+  done
+
+  if (( owners_remaining == 0 )) && curl -s -o /dev/null -m 2 "${CDP_URL}/json/version"; then
+    # Abandoned-instance case -- a recurrence of the ownerless-orphan class this registry exists
+    # to prevent (see STALE_SECONDS above): every marker is gone, yet Chrome is still
+    # live on the automation port. Force-kill it now -- bypassing the ref-count check entirely,
+    # since a genuinely-ownerless instance has no owner left to deregister -- so the caller about
+    # to register as the first new owner below gets a verifiably-fresh, unshared instance rather
+    # than silently inheriting an abandoned one. This process holds the lock kill --force would take.
+    WIN_CHROME_KILL_LOCK_HELD=1 "$win_chrome_kill" --force >/dev/null 2>&1 || :
+  fi
+fi
+
+# win-pwsh insists on a WSL_INTEROP socket (cron jobs and bare units have none), which launching
+# Chrome itself does not: fall back to a live one.
+readonly INTEROP_DIR=/run/WSL
+run_pwsh() {
+  local sock=${WSL_INTEROP-} candidate
+  if [[ ! -S $sock ]]; then
+    for candidate in "$INTEROP_DIR/1_interop" "$INTEROP_DIR"/*_interop; do
+      [[ -S $candidate ]] && { sock=$candidate; break; }
+    done
+  fi
+  WSL_INTEROP=$sock "$win_pwsh" -Command "$1" </dev/null 200>&-
+}
+
+# A quoted heredoc: the PowerShell source needs both kinds of quote.
+read -r -d '' list_chrome <<'POWERSHELL' || :
+Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" -ErrorAction Stop |
+  Where-Object { $_.CommandLine -notlike "*--type=*" } |
+  ForEach-Object { "{0} {1}" -f $_.ProcessId, $_.CommandLine }
+POWERSHELL
+readonly list_chrome
+
+# Sets place_flags from the cache. The file is in /tmp: only four integers are ever taken from it, and none is evaluated.
+cached_slot_flags() {
+  local rect='' shape=$'^(-?[0-9]{1,6}) (-?[0-9]{1,6}) ([0-9]{1,6}) ([0-9]{1,6})\n?$'
+  place_flags=()
+  [[ -f $SLOT_CACHE ]] || return 0   # reading a pipe or a device could block
+  read -r -d '' -n 64 rect 2>/dev/null <"$SLOT_CACHE" || :
+  [[ $rect =~ $shape ]] || return 0
+  place_flags=("--window-position=${BASH_REMATCH[1]},${BASH_REMATCH[2]}" "--window-size=${BASH_REMATCH[3]},${BASH_REMATCH[4]}")
+}
+
+# Asks Windows for the monitors present now and caches slot 1 of them for the next launch. A failed or unreadable answer leaves
+# the cache as it is; no portrait monitor removes it.
+refresh_slot_cache() {
+  local tools="$script_dir/../tools" envelope flags next
+  local shape='^--window-position=(-?[0-9]+),(-?[0-9]+) --window-size=([0-9]+),([0-9]+)$'
+  [[ -r $tools/chrome-doctor.mjs && -r $tools/win-monitors.ps1 ]] || return 0
+  envelope=$(run_pwsh "$(<"$tools/win-monitors.ps1")") &&
+    flags=$(/usr/bin/jq -er 'select(.exit_code == 0) | .stdout' <<<"$envelope" | node "$tools/chrome-doctor.mjs" launch-flags) ||
+    return 0
+  if [[ -z $flags ]]; then
+    rm -f -- "$SLOT_CACHE"
+  elif [[ $flags =~ $shape ]]; then
+    next=$(mktemp "$SLOT_CACHE.XXXXXX") || return 0
+    printf '%s %s %s %s\n' "${BASH_REMATCH[@]:1}" >"$next" && mv -fT -- "$next" "$SLOT_CACHE" || rm -f -- "$next"
+  fi
+}
+
+live_owner_left() {
+  local marker
+  for marker in "$OWNERS_DIR"/*; do
+    [[ -e $marker && ${marker##*/} =~ ^[0-9]+$ ]] && kill -0 "${marker##*/}" 2>/dev/null && return 0
+  done
+  return 1
+}
+
+# Sets foreign_pids (root chrome.exe on the automation profile without the automation port), ours_pids (with
+# it) and mine_pids (carrying this launch's nonce switch). Fails if Windows could not be asked, twice.
+scan_profile_chrome() {
+  local envelope listing='' pid cmd attempt queried=0
+  for attempt in 1 2; do
+    if envelope=$(run_pwsh "$list_chrome") &&
+       listing=$(/usr/bin/jq -er 'select(.exit_code == 0) | .stdout' <<<"$envelope")
+    then
+      queried=1
+      break
+    fi
+    (( attempt == 2 )) || sleep 0.5
+  done
+  (( queried )) || return 1
+  mine_pids=''
+  foreign_pids=''
+  ours_pids=''
+  while read -r pid cmd; do
+    [[ $pid =~ ^[0-9]+$ ]] || continue
+    cmd=${cmd//$'\r'/}
+    cmd="${cmd//\"/} "
+    [[ -n $launch_switch && $cmd == *" $launch_switch "* ]] && mine_pids+=" $pid"
+    cmd=${cmd,,}
+    cmd=${cmd//\//\\}
+    [[ $cmd == *"--user-data-dir=${PROFILE_DIR,,} "* || $cmd == *"--user-data-dir=${PROFILE_DIR,,}\\ "* ]] || continue
+    if [[ $cmd == *"--remote-debugging-port=${CDP_PORT} "* ]]; then ours_pids+=" $pid"; else foreign_pids+=" $pid"; fi
+  done <<<"$listing"
+}
+
+# Undo this launch and nothing else: the interop process started here, and the Chrome carrying this
+# launch's nonce. No owner marker exists yet, so nothing else would.
+kill_own_launch() {
+  local pid envelope
+  [[ -n $chrome_relay ]] && kill "$chrome_relay" 2>/dev/null
+  if ! scan_profile_chrome; then
+    printf 'bin/win-chrome-ensure: could not list chrome.exe; a launched Chrome may still be running (%s)\n' "$launch_switch" >&2
+    return 1
+  fi
+  for pid in $mine_pids; do
+    envelope=$(run_pwsh "& 'C:\Windows\System32\taskkill.exe' /PID $pid /F /T; exit \$LASTEXITCODE") &&
+      /usr/bin/jq -e '.exit_code == 0' <<<"$envelope" >/dev/null ||
+      printf 'bin/win-chrome-ensure: could not kill the launched chrome.exe pid %s\n' "$pid" >&2
+  done
+}
+
+launch_switch=''
+chrome_relay=''
+
+report_foreign() {
+  /usr/bin/jq -cn --arg p "${foreign_pids# }" \
+    '{ready:false,reason:"foreign_chrome_on_profile",pids:($p|split(" ")|map(tonumber))}'
+  printf 'bin/win-chrome-ensure: foreign_chrome_on_profile: chrome.exe pid(s)%s use %s without the automation port. This tool did not start them and will not kill them; close that window.\n' \
+    "$foreign_pids" "$PROFILE_DIR" >&2
+  exit 5
+}
+
+action=''
+
+if curl -s -o /dev/null -m 2 "${CDP_URL}/json/version"; then
+  action=reused
+else
+  # The three --disable-*-throttling/backgrounding switches are Playwright's OWN launch defaults,
+  # replicated here because this bridge attaches to an already-running Chrome over CDP
+  # (connectOverCDP) and connecting that way silently forfeits every switch Playwright would
+  # otherwise have applied at launch. Without them Chromium suspends rendering and throttles JS in
+  # an occluded or minimized window, so requestAnimationFrame stops firing -- and Playwright's
+  # actionability check (_checkElementIsStable) compares an element's bounding box across
+  # consecutive rAF callbacks and re-arms only from inside one, so it never settles: every click
+  # hangs until timeout with the bare "waiting for element to be visible, enabled and stable" and
+  # no sub-log lines (upstream signature: microsoft/playwright#41562).
+  if ! scan_profile_chrome; then
+    /usr/bin/jq -cn '{ready:false,reason:"process_query_failed"}'
+    printf 'bin/win-chrome-ensure: could not list Windows chrome.exe processes; nothing was launched\n' >&2
+    exit 69
+  fi
+  [[ -z $foreign_pids ]] || report_foreign
+  # Unreachable is not gone (a portproxy reset, say): a second chrome.exe would only open another window in the first.
+  if (( relaunch )) && [[ -n $ours_pids ]]; then
+    /usr/bin/jq -cn '{ready:false,reason:"chrome_already_running"}'
+    exit 5
+  fi
+  cached_slot_flags
+  # Chrome ignores unknown switches; this one marks the process as this launch's own.
+  launch_switch="--wsl-bridge-launch=$$-$(/usr/bin/date +%s)-$RANDOM$RANDOM"
+  # Covers the caller giving up during startup (SIGKILL cannot be caught). Removed once the owner is registered.
+  trap 'trap "" INT TERM HUP; kill_own_launch; exit 143' INT TERM HUP
+
+  "${CHROME_EXE}" \
+    --remote-debugging-port="${CDP_PORT}" \
+    --user-data-dir="${PROFILE_DIR}" \
+    --no-first-run --no-default-browser-check \
+    --disable-background-timer-throttling \
+    --disable-backgrounding-occluded-windows \
+    --disable-renderer-backgrounding \
+    "$launch_switch" \
+    "${place_flags[@]}" \
+    about:blank >/tmp/win-chrome-ensure-chrome.log 2>&1 200>&- &
+  chrome_relay=$!
+  disown
+
+  launched=0
+  for _ in $(seq 1 30); do
+    if curl -s -o /dev/null -m 1 "${CDP_URL}/json/version"; then
+      launched=1
+      break
+    fi
+    sleep 0.5
+  done
+
+  if (( launched == 0 )); then
+    if kill_own_launch && [[ -n $foreign_pids ]]; then
+      report_foreign
+    fi
+    /usr/bin/jq -cn '{ready:false,reason:"timeout"}'
+    exit 5
+  fi
+  # The launch took a while and a kill may have given up waiting for this lock meanwhile: check again before letting go.
+  if (( relaunch )) && { [[ -e $KILLED_NOTE ]] || ! live_owner_left; }; then
+    kill_own_launch
+    /usr/bin/jq -cn '{ready:false,reason:"relaunch_refused"}'
+    exit 5
+  fi
+  action=launched
+fi
+
+if (( ! relaunch )); then
+  if ! printf '%s' "$$" > "$OWNERS_DIR/$owner_pid"; then
+    printf 'bin/win-chrome-ensure: could not write owner marker for pid %s\n' "$owner_pid" >&2
+    exit 74
+  fi
+  rm -f -- "$KILLED_NOTE"   # a caller wants Chrome again
+fi
+
+trap - INT TERM HUP
+
+# Registration complete -- release the mutex explicitly now rather than waiting for the script to
+# exit and the fd to close. Also released implicitly on any earlier exit path above (fd 200 closes
+# with the process), so this is a courtesy for the common success path, not the only release point.
+/usr/bin/flock -u 200
+
+# Detached, with neither the lock fd nor the caller's stdin, stdout or stderr, so that nothing waits for it.
+if [[ $action == launched ]]; then
+  refresh_slot_cache </dev/null >/dev/null 2>&1 200>&- 9>&- &
+  disown
+fi
+
+# Keep windows in their portrait slots (docs/chrome-window-visibility.md). The watcher is a lock-guarded singleton that exits when
+# the last owner is gone; failure to start it never fails ensure. Opt out: WIN_CHROME_WATCH=0.
+if [[ "${WIN_CHROME_WATCH:-1}" != 0 && -x "$script_dir/win-chrome-watch" ]]; then
+  setsid nohup "$script_dir/win-chrome-watch" "$CDP_URL" >>/tmp/win-chrome-watch.log 2>&1 9>&- 200>&- </dev/null &
+  disown
+fi
+
+/usr/bin/jq -cn \
+  --arg cdp_url "$CDP_URL" \
+  --arg action "$action" \
+  --argjson owner_pid "$owner_pid" \
+  '{ready:true,cdp_url:$cdp_url,action:$action,owner_pid:$owner_pid}'
+exit 0

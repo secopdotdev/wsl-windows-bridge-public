@@ -1,0 +1,321 @@
+#!/usr/bin/env bash
+
+set -u
+
+# SECONDARY defense-in-depth ONLY. splice_literal (below) is the actual guarantee that caller
+# data is spliced into the PowerShell template literally; this line exists to additionally cover
+# any FUTURE ${var//pattern/replacement} substitution added to this file by a later change. The
+# `2>/dev/null || :` guard is mandatory, not decorative: a bash that does not know this option
+# fails the call loudly with `invalid shell option name` and rc=1.
+shopt -u patsub_replacement 2>/dev/null || :
+
+# The two reserved placeholder tokens the PowerShell template below is spliced over. Declared
+# here so the sentinel-collision guard can reject caller data containing either of them before
+# any composition happens.
+readonly WIN_LAUNCH_TARGET_TOKEN='__WIN_LAUNCH_TARGET__'
+readonly WIN_LAUNCH_ARGS_TOKEN='__WIN_LAUNCH_ARGS__'
+
+usage() {
+  printf 'Usage: bin/win-launch TARGET_WSL_PATH [ARGS...]\n' >&2
+}
+
+# splice_literal HAYSTACK NEEDLE REPLACEMENT
+# Replaces every occurrence of NEEDLE in HAYSTACK with REPLACEMENT, treating REPLACEMENT as
+# LITERAL text, and leaves the result in the global splice_result.
+#
+# This exists because bash 5.2's `patsub_replacement` shell option -- ON BY DEFAULT (confirmed
+# `on` in bash 5.2.21) -- makes an unescaped `&` in the REPLACEMENT text of
+# ${var//pattern/replacement} expand to the matched pattern, exactly like sed's s///. That
+# silently rewrote every `&` in a caller's target path or argument into the placeholder token
+# itself, with no error surfaced. That was a real shipped defect in this script, not a
+# hypothesis: every `&` in a target path or argument came out the far side as the 19-character
+# token `__WIN_LAUNCH_ARGS__` / `__WIN_LAUNCH_TARGET__`, and the caller still saw success.
+# tests/test-process-control.sh's `ampersand-red` case reproduces it against the pre-fix source.
+# The same replacement-escaping pass also
+# collapsed the `\\` of a UNC target path to a single `\`.
+#
+# This helper uses only prefix/suffix removal (${hay%%"$needle"*}, ${hay#*"$needle"}) and plain
+# string append. None of those have ANY `&` semantics in ANY bash version, so the fix does not
+# depend on the shell option's state -- it removes the dependence rather than compensating for
+# it. It also never rescans its own replacement text, so a replacement that itself contains the
+# needle cannot loop or re-substitute.
+#
+# The obvious alternative -- escaping the replacement, ${repl//&/\\&} -- was measured and
+# REJECTED: it is correct only while `patsub_replacement` is on. With the option OFF the same
+# expression injects literal backslashes into the result, and those survive into the PowerShell
+# single-quoted string and reach Windows as part of the argument. That trades one silent
+# corruption for a different one.
+#
+# The result is returned through a global rather than printed and captured with $(...), because
+# command substitution strips trailing newlines and the composed script must stay byte-exact.
+splice_result=
+splice_literal() {
+  local hay=$1
+  local needle=$2
+  local repl=$3
+  local out=''
+
+  while [[ "$hay" == *"$needle"* ]]; do
+    out+=${hay%%"$needle"*}$repl
+    hay=${hay#*"$needle"}
+  done
+
+  splice_result="$out$hay"
+}
+
+# ps_quote_escape TEXT: doubles every character PowerShell accepts as a single-quote delimiter
+# (ASCII ' and U+2018, U+2019, U+201A, U+201B) and leaves the result in ps_escaped, for use
+# inside '...'. Byte escapes, so it also works in a C locale.
+ps_escaped=
+ps_quote_escape() {
+  local out=$1 quote
+  for quote in "'" $'\xe2\x80\x98' $'\xe2\x80\x99' $'\xe2\x80\x9a' $'\xe2\x80\x9b'; do
+    out=${out//"$quote"/"$quote$quote"}
+  done
+  ps_escaped=$out
+}
+
+fail_prerequisite() {
+  printf 'bin/win-launch: required executable is missing or unusable: %s\n' "$1" >&2
+  exit 69
+}
+
+if [[ "${1-}" == '--help' || "${1-}" == '-h' ]]; then
+  cat <<'HELP'
+Usage: bin/win-launch TARGET_WSL_PATH [ARGS...]
+Starts a Windows program and prints its pid, image_name, start_time and window_title as JSON.
+If firefox.exe or notepad.exe handed off to a running instance: exit 0, handed_off true, pid and start_time null.
+Example: bin/win-launch /mnt/c/Windows/System32/winver.exe
+exit: 0 launched, 5 launched process could not be identified, 64 usage, 69 prerequisite, 74 internal
+HELP
+  exit 0
+fi
+
+if (( $# == 0 )); then
+  usage
+  exit 64
+fi
+
+target_wsl_path=$1
+shift
+launch_args=("$@")
+
+# Sentinel-collision guard. The PowerShell template is composed by splicing caller data over the
+# two reserved placeholder tokens, so caller data that itself contains one of those tokens would
+# corrupt the composed script. Silently corrupting on a collision is the same class of defect the
+# splice_literal fix above exists to remove -- fail loud instead. Exit 64 (usage) per this
+# script's documented exit triad.
+for collision_candidate in "$target_wsl_path" "${launch_args[@]}"; do
+  if [[ "$collision_candidate" == *"$WIN_LAUNCH_TARGET_TOKEN"* ||
+        "$collision_candidate" == *"$WIN_LAUNCH_ARGS_TOKEN"* ]]
+  then
+    printf 'bin/win-launch: sentinel_token_collision: a target path or argument contains the reserved template placeholder %s or %s\n' \
+      "$WIN_LAUNCH_TARGET_TOKEN" "$WIN_LAUNCH_ARGS_TOKEN" >&2
+    exit 64
+  fi
+done
+unset collision_candidate
+
+script_dir=$(
+  CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P
+) || {
+  printf 'bin/win-launch: could not resolve script directory\n' >&2
+  exit 69
+}
+readonly script_dir
+# Test-only override seam: unset by default, so every real invocation resolves the real sibling
+# script exactly as before. tests/test-process-control.sh's --ampersand and --ampersand-red modes
+# set this to a capture stub so the composed PowerShell script can be asserted byte-exact without
+# contacting Windows at all (no process launched, no port opened, no browser started).
+win_pwsh="${WIN_LAUNCH_PWSH_OVERRIDE:-$script_dir/win-pwsh}"
+readonly win_pwsh
+
+for required_path in \
+  "$win_pwsh" \
+  /usr/bin/wslpath \
+  /usr/bin/jq
+do
+  [[ -x "$required_path" ]] || fail_prerequisite "$required_path"
+done
+
+if [[ ! -x "$target_wsl_path" ]]; then
+  printf 'bin/win-launch: target_not_found=%s\n' "$target_wsl_path" >&2
+  exit 69
+fi
+
+if ! windows_target_path=$(/usr/bin/wslpath -w -- "$target_wsl_path"); then
+  printf 'bin/win-launch: could not translate target path to Windows form: %s\n' \
+    "$target_wsl_path" >&2
+  exit 74
+fi
+
+read -r -d '' powershell_launch <<'POWERSHELL' || :
+$ErrorActionPreference = 'Stop'
+$targetPath = '__WIN_LAUNCH_TARGET__'
+$extraArgs = @(__WIN_LAUNCH_ARGS__)
+
+$startParams = @{ FilePath = $targetPath; PassThru = $true }
+if ($extraArgs.Count -gt 0) {
+  $startParams.ArgumentList = $extraArgs
+}
+
+# Recorded before launching: a single-instance program (a browser already open) takes the request
+# into its existing process and the new one exits 0. An exit 0 beside a same-named process proves
+# that for no other program, so only the ones listed here may report a hand-off.
+$singleInstance = @('firefox.exe', 'notepad.exe')
+$leafName = [IO.Path]::GetFileName($targetPath)
+# A version or help query exits 0 by design and hands nothing to the running instance.
+$queryFlags = @('--version', '-version', '-v', '--full-version', '--help', '-help', '-h', '-?', '/?')
+if (@($extraArgs | Where-Object { $queryFlags -contains $_ }).Count -gt 0) { $singleInstance = @() }
+$alreadyRunning = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq $leafName }).Count -gt 0
+
+$p = Start-Process @startParams
+$null = $p.Handle  # keeps ExitCode readable after the process has gone
+
+$deadline = (Get-Date).AddMilliseconds(4000)
+$currentPid = $p.Id
+$stableCount = 0
+$resolvedProcess = $null
+while ((Get-Date) -lt $deadline) {
+  $candidate = Get-CimInstance Win32_Process -Filter "ProcessId=$currentPid" -ErrorAction SilentlyContinue
+  if ($null -ne $candidate) {
+    $stableCount++
+    if ($stableCount -ge 2) {
+      $resolvedProcess = $candidate
+      break
+    }
+  } else {
+    $child = Get-CimInstance Win32_Process |
+      Where-Object { $_.ParentProcessId -eq $currentPid } |
+      Sort-Object CreationDate -Descending |
+      Select-Object -First 1
+    if ($null -ne $child) {
+      $currentPid = $child.ProcessId
+    }
+    $stableCount = 0
+  }
+  Start-Sleep -Milliseconds 200
+}
+
+if ($null -eq $resolvedProcess) {
+  $resolvedProcess = Get-CimInstance Win32_Process -Filter "ProcessId=$currentPid" -ErrorAction SilentlyContinue
+}
+
+if ($null -eq $resolvedProcess -and $singleInstance -contains $leafName -and $alreadyRunning -and $p.HasExited -and $p.ExitCode -eq 0) {
+  # No pid: the process that took the request was running before this call, and must not be
+  # offered to bin/win-kill as something this call started.
+  [pscustomobject][ordered]@{
+    pid = $null
+    image_name = [string]$leafName
+    start_time = $null
+    window_title = ''
+    handed_off = $true
+  } | ConvertTo-Json -Compress
+  exit 0
+}
+
+if ($null -eq $resolvedProcess) {
+  throw "win-launch: could not resolve tracked process identity for launched PID $($p.Id) (last checked PID $currentPid) within the 4000ms poll window"
+}
+
+$windowTitle = ''
+$liveHandle = Get-Process -Id $resolvedProcess.ProcessId -ErrorAction SilentlyContinue
+if ($null -ne $liveHandle) {
+  $windowTitle = [string]$liveHandle.MainWindowTitle
+}
+
+[pscustomobject][ordered]@{
+  pid = [int]$resolvedProcess.ProcessId
+  image_name = [string]$resolvedProcess.Name
+  start_time = $resolvedProcess.CreationDate.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture)
+  window_title = $windowTitle
+} | ConvertTo-Json -Compress
+POWERSHELL
+readonly powershell_launch
+
+ps_quote_escape "$windows_target_path"
+escaped_target=$ps_escaped
+
+if (( ${#launch_args[@]} == 0 )); then
+  escaped_args=''
+else
+  escaped_args_parts=()
+  for arg in "${launch_args[@]}"; do
+    ps_quote_escape "$arg"
+    escaped_args_parts+=("'$ps_escaped'")
+  done
+  escaped_args=$(IFS=,; printf '%s' "${escaped_args_parts[*]}")
+fi
+
+# Target first, then args -- the same two-step order this composition has always used. Both go
+# through splice_literal so neither substitution can be rewritten by patsub_replacement.
+splice_literal "$powershell_launch" "$WIN_LAUNCH_TARGET_TOKEN" "$escaped_target"
+script=$splice_result
+splice_literal "$script" "$WIN_LAUNCH_ARGS_TOKEN" "$escaped_args"
+script=$splice_result
+
+envelope=$("$win_pwsh" -Command "$script") || {
+  wrapper_status=$?
+  printf 'bin/win-launch: win-pwsh wrapper invocation failed exit=%s\n' "$wrapper_status" >&2
+  exit 74
+}
+
+if ! /usr/bin/jq -e \
+    'type == "object" and
+     (keys | sort == ["exit_code","stderr","stdout"]) and
+     (.exit_code | type == "number") and
+     (.stdout | type == "string") and
+     (.stderr | type == "string")' \
+    <<<"$envelope" >/dev/null
+then
+  printf 'bin/win-launch: wrapper_envelope_invalid\n' >&2
+  exit 74
+fi
+
+envelope_stderr=$(/usr/bin/jq -r '.stderr' <<<"$envelope")
+if /usr/bin/grep -Fq 'UtilBindVsockAnyPort' <<<"$envelope_stderr" &&
+   /usr/bin/grep -Fq 'socket failed 1' <<<"$envelope_stderr"
+then
+  printf 'bin/win-launch: host_interop_denied\n%s\n' "$envelope_stderr" >&2
+  exit 69
+fi
+
+child_exit=$(/usr/bin/jq -r '.exit_code' <<<"$envelope")
+if (( child_exit != 0 )); then
+  captured_error=$(/usr/bin/jq -r '.stderr | gsub("[\\r\\n]+$"; "")' <<<"$envelope")
+  printf 'bin/win-launch: launch_resolution_failed exit=%s stderr=%s\n' \
+    "$child_exit" "${captured_error:-no_stderr}" >&2
+  exit 5
+fi
+
+if ! identity_json=$(/usr/bin/jq -cer '.stdout | fromjson' <<<"$envelope"); then
+  printf 'bin/win-launch: identity_json_parse_failed\n' >&2
+  exit 74
+fi
+
+if ! /usr/bin/jq -e \
+    '(.image_name | type == "string" and length > 0) and
+     if .handed_off == true then
+       ((keys | sort) == ["handed_off","image_name","pid","start_time","window_title"]) and
+       .pid == null and .start_time == null
+     else
+       ((keys | sort) == ["image_name","pid","start_time","window_title"]) and
+       (.pid | type == "number") and
+       (.start_time | type == "string" and length > 0)
+     end' \
+    <<<"$identity_json" >/dev/null
+then
+  printf 'bin/win-launch: identity_shape_invalid\n' >&2
+  exit 74
+fi
+
+if ! merged=$(/usr/bin/jq -cn \
+    --argjson envelope "$envelope" \
+    --argjson identity "$identity_json" \
+    '$envelope + $identity'
+); then
+  printf 'bin/win-launch: could not merge envelope and identity\n' >&2
+  exit 74
+fi
+
+printf '%s\n' "$merged"

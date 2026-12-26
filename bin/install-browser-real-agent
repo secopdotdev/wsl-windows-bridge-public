@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# install-browser-real-agent — opt a project in to the signed-in (real-mode) browser subagent.
+# Renders tools/browser-real-agent/browser-real-playwright-sonnet.md.tmpl into <project>/.claude/agents/ with this
+# checkout's wrapper path (inline MCP servers get no ${HOME}/env expansion, so the path must be absolute and is
+# derived here at runtime). The file is machine-specific, so it is added to the project's git exclude, not committed.
+# Prints one JSON envelope on stdout.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
+TMPL="$REPO/tools/browser-real-agent/browser-real-playwright-sonnet.md.tmpl"
+WRAPPER="$REPO/bin/playwright-mcp-windows"
+NAME="browser-real-playwright-sonnet"
+MARK_MD='<!-- wsl-windows-bridge:browser-real -->'
+DIRECTION="Signed-in browser: when the operator asks for their real/signed-in Chrome, dispatch \`$NAME\` (model sonnet, effort medium); Chrome's Allow prompt is answered once per project (bin/win-chrome-real-hold), then not again until the hold ends. $MARK_MD"
+
+usage() {
+  cat <<EOF
+Usage: install-browser-real-agent [--remove] [--add-direction] [--approve] [--no-check] <project-dir>
+
+Installs (or with --remove, removes) the $NAME subagent in <project-dir>/.claude/agents/.
+It differs from the scrap browser agent only in holding the operator's signed-in Chrome sessions
+(real mode). Chrome's Allow prompt is answered ONCE per project: a per-project holder keeps the approved connection
+(bin/win-chrome-real-hold), so later dispatches show no prompt until Chrome restarts, WSL/Windows restarts or the idle TTL (12 h) ends it.
+
+  --add-direction  also append one routing line to the project's CLAUDE.md (or .claude/CLAUDE.md); --remove deletes it
+  --approve        after installing, start the holder now and wait up to 120 s for the operator to click Allow in Chrome
+  --no-check       skip the bin/win-chrome-real readiness probe
+After installing, open Claude Code once in <project-dir> and accept the folder-trust dialog: inline MCP servers
+in a project agent are skipped until that folder is trusted.
+EOF
+}
+
+die() { printf '{"ok":false,"error":%s}\n' "$(printf '%s' "$2" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"; exit "$1"; }
+
+REMOVE=0; ADD_DIR=0; APPROVE=0; CHECK=1; PROJECT=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --remove) REMOVE=1 ;;
+    --add-direction) ADD_DIR=1 ;;
+    --approve) APPROVE=1 ;;
+    --no-check) CHECK=0 ;;
+    -h|--help) usage; exit 0 ;;
+    -*) usage >&2; die 64 "unknown option $1" ;;
+    *) [[ -z "$PROJECT" ]] || die 64 "one project dir only"; PROJECT="$1" ;;
+  esac
+  shift
+done
+[[ -n "$PROJECT" ]] || { usage >&2; die 64 "project dir required"; }
+[[ -d "$PROJECT" ]] || die 66 "not a directory: $PROJECT"
+PROJECT="$(cd "$PROJECT" && pwd -P)"
+[[ -f "$TMPL" ]] || die 70 "template missing: $TMPL"
+[[ -x "$WRAPPER" ]] || die 70 "wrapper not executable: $WRAPPER"
+[[ "$WRAPPER" != *$'\n'* ]] || die 70 "wrapper path contains a newline"
+
+KEY="$(printf '%s' "$PROJECT" | sha256sum | cut -c1-8)"   # per-project holder key: one approval per project path
+DEST_DIR="$PROJECT/.claude/agents"
+DEST="$DEST_DIR/$NAME.md"
+MARKER='installed-by: wsl-windows-bridge/bin/install-browser-real-agent'
+
+# git exclude (worktree-safe); empty when the project is not a git repo
+EXCLUDE=""
+if git -C "$PROJECT" rev-parse --git-dir >/dev/null 2>&1; then
+  EXCLUDE="$(git -C "$PROJECT" rev-parse --path-format=absolute --git-path info/exclude)"
+fi
+EXCLUDE_LINE="/.claude/agents/$NAME.md"
+
+claude_md() {
+  if [[ -f "$PROJECT/CLAUDE.md" ]]; then echo "$PROJECT/CLAUDE.md"
+  elif [[ -f "$PROJECT/.claude/CLAUDE.md" ]]; then echo "$PROJECT/.claude/CLAUDE.md"; fi
+}
+
+if [[ $REMOVE -eq 1 ]]; then
+  removed=false
+  if [[ -f "$DEST" ]]; then
+    grep -q -- "$MARKER" "$DEST" || die 73 "$DEST was not installed by this tool; not removing"
+    rm -- "$DEST"; removed=true
+  fi
+  "$REPO/bin/win-chrome-real-hold" stop "$KEY" >/dev/null 2>&1 || true   # also drop the held approval for this project
+  if [[ -n "$EXCLUDE" && -f "$EXCLUDE" ]] && grep -qxF -- "$EXCLUDE_LINE" "$EXCLUDE"; then
+    grep -vxF -- "$EXCLUDE_LINE" "$EXCLUDE" > "$EXCLUDE.tmp.$$" || true
+    mv -- "$EXCLUDE.tmp.$$" "$EXCLUDE"
+  fi
+  cm="$(claude_md)"
+  if [[ -n "$cm" ]] && grep -qF -- "$MARK_MD" "$cm"; then
+    grep -vF -- "$MARK_MD" "$cm" > "$cm.tmp.$$" || true
+    cat -- "$cm.tmp.$$" > "$cm"; rm -f -- "$cm.tmp.$$"
+  fi
+  printf '{"ok":true,"action":"remove","file":"%s","removed":%s}\n' "$DEST" "$removed"
+  exit 0
+fi
+
+# render
+[[ -d "$REPO/node_modules/playwright-core" ]] || die 70 "playwright-core missing: run npm ci in $REPO (the holder needs it)"
+RENDERED="$(python3 -c '
+import sys
+t = open(sys.argv[1]).read()
+sys.stdout.write(t.replace("@WRAPPER@", sys.argv[2]).replace("@KEY@", sys.argv[3]))
+' "$TMPL" "$WRAPPER" "$KEY")"
+action=installed
+if [[ -f "$DEST" ]]; then
+  if [[ "$(cat -- "$DEST")" == "$RENDERED" ]]; then action=unchanged
+  else die 73 "$DEST exists and differs; run with --remove first (nothing overwritten)"; fi
+fi
+if [[ $action == installed ]]; then
+  mkdir -p -- "$DEST_DIR"
+  printf '%s\n' "$RENDERED" > "$DEST"
+fi
+
+excluded=false
+if [[ -n "$EXCLUDE" ]]; then
+  mkdir -p -- "$(dirname "$EXCLUDE")"
+  grep -qxF -- "$EXCLUDE_LINE" "$EXCLUDE" 2>/dev/null || printf '%s\n' "$EXCLUDE_LINE" >> "$EXCLUDE"
+  excluded=true
+fi
+
+direction=false
+if [[ $ADD_DIR -eq 1 ]]; then
+  cm="$(claude_md)"
+  [[ -n "$cm" ]] || die 66 "no CLAUDE.md or .claude/CLAUDE.md in $PROJECT; agent file installed, direction line not added"
+  grep -qF -- "$MARK_MD" "$cm" || printf '\n%s\n' "$DIRECTION" >> "$cm"
+  direction=true
+fi
+
+hold=null
+if [[ $APPROVE -eq 1 ]]; then
+  hold="$("$REPO/bin/win-chrome-real-hold" ensure "$KEY" --wait 120 </dev/null 2>/dev/null || true)"
+  printf '%s' "$hold" | jq -e . >/dev/null 2>&1 || hold=null
+fi
+
+ready=null; reason=null
+if [[ $CHECK -eq 1 ]]; then
+  probe="$("$REPO/bin/win-chrome-real" --no-launch </dev/null 2>/dev/null || true)"
+  ready="$(printf '%s' "$probe" | python3 -c 'import json,sys
+try: d=json.load(sys.stdin); print(json.dumps(bool(d.get("ready"))))
+except Exception: print("null")')"
+  reason="$(printf '%s' "$probe" | python3 -c 'import json,sys
+try: d=json.load(sys.stdin); print(json.dumps(d.get("reason")))
+except Exception: print("null")')"
+fi
+
+printf '{"ok":true,"action":"%s","file":"%s","hold_key":"%s","git_excluded":%s,"direction_line":%s,"chrome_ready":%s,"chrome_reason":%s,"hold":%s,"next":"open Claude Code in %s and accept the folder-trust dialog; approve Chrome once with: %s/bin/win-chrome-real-hold ensure %s --wait 120 (or re-run with --approve)"}\n' \
+  "$action" "$DEST" "$KEY" "$excluded" "$direction" "$ready" "$reason" "$hold" "$PROJECT" "$REPO" "$KEY"

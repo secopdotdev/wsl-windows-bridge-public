@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+
+set -u
+
+# Deterministic Windows-side working directory, set to the root of the discovered system drive.
+#
+# Without it PowerShell inherits the caller's WSL cwd as a \\wsl.localhost\... UNC path, and
+# Windows then silently DEGRADES rather than erroring. Measured: the
+# browser-agnostic ShellExecute form
+# `bin/win-pwsh -Command "Start-Process -FilePath '<url>'"` returned
+# {"stdout":"OK\n","stderr":"","exit_code":0} and NEVER OPENED THE URL -- a WSL-side listener
+# received nothing across a 25-second window. Prefixing the identical command with
+# `Set-Location 'C:\'` made it work and delivered the URL byte-exact, proving the UNC cwd was
+# the cause. The same root cause surfaces as `UNC paths are not supported. Defaulting to
+# Windows directory.` from Windows node.exe launched from a WSL cwd.
+#
+# A false success in a shared primitive is materially worse than a hard failure: an agent
+# reports the link was opened when it was not.
+usage() {
+  printf "Usage: bin/win-pwsh -Command '...'\n" >&2
+}
+
+fail_prerequisite() {
+  printf 'bin/win-pwsh: required executable is missing or unusable: %s\n' "$1" >&2
+  exit 69
+}
+
+if [[ "${1-}" == '--help' || "${1-}" == '-h' ]]; then
+  cat <<'HELP'
+Usage: bin/win-pwsh -Command '...'
+Runs PowerShell (discovered via /proc/mounts) on the Windows host, -NoProfile -NonInteractive,
+in the system drive root. Prints {"stdout","stderr","exit_code"}; check exit_code.
+Never splice untrusted data into the command string; use a bin/* primitive.
+exit: 0 ran (see exit_code), 64 usage, 69 prerequisite missing, 74 internal
+HELP
+  exit 0
+fi
+
+if (( $# == 0 )); then
+  usage
+  exit 64
+fi
+
+# Reject a caller-supplied -WorkingDirectory (or its documented -wd alias, or any unambiguous
+# prefix of the parameter name -- PowerShell parameter matching is case-insensitive and accepts
+# prefixes).
+#
+# This is a REAL guard, not a documentation note. Measured: pwsh does NOT error on a duplicate
+# -WorkingDirectory -- the LAST one silently wins, rc=0. Because the caller's arguments are
+# appended after this wrapper's own, a caller passing its own -WorkingDirectory would silently
+# defeat the guarantee WIN_CWD exists to establish -- the very same UNC-cwd false-success class
+# documented above. Do not "simplify" this away believing PowerShell would have errored
+# on its own; it does not.
+#
+# A caller that genuinely needs a different working directory sets it inside its own command
+# (Set-Location / Push-Location), which leaves this wrapper's guarantee intact and visible.
+is_working_directory_flag() {
+  local candidate=${1,,}
+  local flag
+
+  case "$candidate" in
+    -*|/*) flag=${candidate#?} ;;
+    *) return 1 ;;
+  esac
+
+  flag=${flag#-}
+  flag=${flag%%=*}
+
+  [[ "$flag" == 'wd' ]] && return 0
+  # A single "w" is genuinely ambiguous (-WindowStyle vs -WorkingDirectory) and pwsh rejects it
+  # itself, so require at least two characters before treating a prefix as this parameter.
+  (( ${#flag} >= 2 )) && [[ "workingdirectory" == "$flag"* ]] && return 0
+  return 1
+}
+
+for caller_arg in "$@"; do
+  if is_working_directory_flag "$caller_arg"; then
+    printf 'bin/win-pwsh: caller_working_directory_rejected: this wrapper always runs PowerShell at the system drive root; use Set-Location or Push-Location inside your own command instead of passing %s\n' \
+      "$caller_arg" >&2
+    exit 64
+  fi
+done
+unset caller_arg
+
+# Test-only override seams (unset in normal operation).
+init_bin=${WIN_PWSH_INIT_OVERRIDE:-/init}
+mounts_source=${WIN_PWSH_PROC_MOUNTS_OVERRIDE:-/proc/mounts}
+
+# Discover the system drive and its mount point from /proc/mounts, the same way bin/win-open-url
+# does: the in-box Windows PowerShell 5.1 marks the system drive. Never a hardcoded /mnt/c or C:.
+readonly PWSH_51='Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
+system_mount=''
+system_drive=''
+while IFS=$'\t' read -r mountpoint drive; do
+  # -s skips 0-byte App-Execution-Alias reparse points.
+  [[ -n "$mountpoint" && -n "$drive" && -s "$mountpoint/$PWSH_51" ]] || continue
+  system_mount=$mountpoint
+  system_drive=${drive^^}
+  break
+done < <(/usr/bin/awk '($3=="drvfs" || $3=="9p" || $3=="virtiofs") {
+       mp=$2; d="";
+       if (match($4, /path=[A-Za-z]:/)) d = substr($4, RSTART+5, 1);
+       else if ($1 ~ /^[A-Za-z]:/)     d = substr($1, 1, 1);
+       if (d != "") print mp "\t" d
+     }' "$mounts_source")
+
+if [[ -z "$system_drive" ]]; then
+  fail_prerequisite "no Windows system drive discoverable via $mounts_source"
+fi
+
+pwsh_path=''
+for candidate in \
+  'Program Files/PowerShell/7/pwsh.exe' \
+  'Program Files/PowerShell/7-preview/pwsh.exe' \
+  'Program Files/PowerShell/6/pwsh.exe' \
+  "$PWSH_51"
+do
+  if [[ -s "$system_mount/$candidate" ]]; then
+    pwsh_path="$system_mount/$candidate"
+    break
+  fi
+done
+readonly PWSH=$pwsh_path
+readonly WIN_CWD="$system_drive:\\"
+
+for required_path in \
+  "$init_bin" \
+  "$PWSH" \
+  /usr/bin/mktemp \
+  /usr/bin/sed \
+  /usr/bin/jq \
+  /usr/bin/grep \
+  /usr/bin/unlink \
+  /usr/bin/rmdir
+do
+  [[ -x "$required_path" ]] || fail_prerequisite "$required_path"
+done
+
+interop_socket=${WSL_INTEROP:-}
+if [[ -z "$interop_socket" || ! -S "$interop_socket" ]]; then
+  printf 'bin/win-pwsh: required WSL_INTEROP socket is missing or invalid: %s\n' \
+    "${interop_socket:-<unset>}" >&2
+  exit 69
+fi
+
+if ! capture_dir=$(/usr/bin/mktemp -d /tmp/win-pwsh.XXXXXX); then
+  printf 'bin/win-pwsh: could not create private capture directory\n' >&2
+  exit 74
+fi
+
+stdout_raw="$capture_dir/stdout.raw"
+stderr_raw="$capture_dir/stderr.raw"
+stdout_txt="$capture_dir/stdout.txt"
+stderr_txt="$capture_dir/stderr.txt"
+
+cleanup_capture_dir() {
+  [[ ! -e "$stdout_raw" ]] || /usr/bin/unlink -- "$stdout_raw" || :
+  [[ ! -e "$stderr_raw" ]] || /usr/bin/unlink -- "$stderr_raw" || :
+  [[ ! -e "$stdout_txt" ]] || /usr/bin/unlink -- "$stdout_txt" || :
+  [[ ! -e "$stderr_txt" ]] || /usr/bin/unlink -- "$stderr_txt" || :
+  /usr/bin/rmdir -- "$capture_dir" 2>/dev/null || :
+}
+trap cleanup_capture_dir EXIT
+
+if ! : >"$stdout_raw" ||
+   ! : >"$stderr_raw" ||
+   ! : >"$stdout_txt" ||
+   ! : >"$stderr_txt"
+then
+  printf 'bin/win-pwsh: could not initialize capture files\n' >&2
+  exit 74
+fi
+
+# Make PowerShell write UTF-8, so non-ASCII stdout survives the JSON envelope (the console
+# default is the OEM code page). Prefixed to the -Command text, on its own line so a caller's error
+# positions stay recognisable. A script that must start with `using`, `param` or a named block
+# (begin, process, end, dynamicparam, clean) is left alone, with any comments or attributes before it.
+utf8_prefix='try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}'
+readonly utf8_prefix
+
+# Sets `rest` to the command text with leading blank lines and comments removed.
+skip_leading_trivia() {
+  rest=$1
+  while :; do
+    rest=${rest#"${rest%%[![:space:]]*}"}
+    case $rest in
+      '<#'*'#>'*) rest=${rest#*'#>'} ;;
+      '#'*[$'\r\n']*) rest=${rest#*[$'\r\n']} ;;
+      *) return ;;
+    esac
+  done
+}
+
+# True when nothing may be put in front of this -Command text: it starts with `using`, a `param`
+# block (with or without attributes) or a named block.
+must_stay_first() {
+  local rest depth i
+  skip_leading_trivia "$1"
+  # Step over attributes such as [CmdletBinding()], matching brackets so nested types stay whole.
+  while [[ $rest == '['* ]]; do
+    depth=0
+    for (( i = 0; i < ${#rest}; i++ )); do
+      case ${rest:i:1} in
+        '[') depth=$((depth + 1)) ;;
+        ']') depth=$((depth - 1)); (( depth == 0 )) && break ;;
+      esac
+    done
+    (( depth == 0 )) || return 1
+    skip_leading_trivia "${rest:i+1}"
+  done
+  [[ "${rest,,}" =~ ^using[[:space:]] ]] && return 0
+  [[ "${rest,,}" =~ ^(param|dynamicparam|begin|process|end|clean) ]] || return 1
+  local word=${BASH_REMATCH[1]} opener='{'
+  [[ $word != param ]] || opener='('
+  # A comment may sit between the keyword and its bracket.
+  skip_leading_trivia "${rest:${#word}}"
+  [[ $rest == "$opener"* ]]
+}
+
+args=("$@")
+for (( i = 0; i + 1 < ${#args[@]}; i++ )); do
+  flag=${args[i],,}
+  # Everything after -File (or a bare .ps1 path, or -EncodedCommand) belongs to that script, whose
+  # own -C or -Command parameters are not PowerShell's.
+  name=${flag#[-/]}
+  name=${name#-}
+  if [[ "$flag" == [-/]?* && ( "file" == "$name"* || "encodedcommand" == "$name"* || "$name" == ec ) ]] ||
+     [[ "$flag" != [-/]* && "$flag" == *.ps1 ]]
+  then
+    break
+  fi
+  if [[ "$flag" == [-/]c* && "command" == "${flag:1}"* ]]; then
+    body=${args[i+1]}
+    if [[ "$body" != '-' ]] && ! must_stay_first "$body"; then
+      args[i+1]="$utf8_prefix"$'\n'"$body"
+    fi
+    break
+  fi
+done
+
+# -WorkingDirectory's position is load-bearing: it must sit in the fixed parameter prefix, BEFORE
+# "$@". PowerShell's -Command consumes every remaining argument, so a parameter placed after the
+# caller's arguments would be swallowed into the caller's command string instead of being parsed
+# as a pwsh parameter (reproduced: it raises a ParserError). The executable path still appears
+# twice -- the first selects the /init handler target, the second preserves argv zero.
+# The subshell also starts from the drive's mount point: Windows PowerShell 5.1 accepts
+# -WorkingDirectory and ignores it, so there the inherited directory is what counts.
+if (cd -- "$system_mount" &&
+    exec "$init_bin" "$PWSH" "$PWSH" -NoLogo -NoProfile -NonInteractive -WorkingDirectory "$WIN_CWD" "${args[@]}") \
+    >"$stdout_raw" 2>"$stderr_raw"
+then
+  child_exit=0
+else
+  child_exit=$?
+fi
+
+if (( child_exit == 1 )) &&
+   /usr/bin/grep -Fq 'UtilBindVsockAnyPort' "$stderr_raw" &&
+   /usr/bin/grep -Fq 'socket failed 1' "$stderr_raw"
+then
+  if ! printf '%s\n' \
+      'bin/win-pwsh: this tool call needs approved WSL host-interop permission; this is not Windows administrator/UAC elevation.' \
+      >>"$stderr_raw"
+  then
+    printf 'bin/win-pwsh: could not append host-interop guidance\n' >&2
+    exit 74
+  fi
+fi
+
+if ! /usr/bin/sed 's/\r$//' "$stdout_raw" >"$stdout_txt"; then
+  printf 'bin/win-pwsh: could not normalize stdout\n' >&2
+  exit 74
+fi
+
+if ! /usr/bin/sed 's/\r$//' "$stderr_raw" >"$stderr_txt"; then
+  printf 'bin/win-pwsh: could not normalize stderr\n' >&2
+  exit 74
+fi
+
+if ! envelope=$(
+  /usr/bin/jq -cn \
+    --rawfile stdout "$stdout_txt" \
+    --rawfile stderr "$stderr_txt" \
+    --argjson exit_code "$child_exit" \
+    '{stdout:$stdout,stderr:$stderr,exit_code:$exit_code}'
+); then
+  printf 'bin/win-pwsh: could not serialize capture envelope\n' >&2
+  exit 74
+fi
+
+printf '%s\n' "$envelope"

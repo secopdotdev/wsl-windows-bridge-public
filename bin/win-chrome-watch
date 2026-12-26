@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Singleton self-heal watcher for the shared scrap Chrome: keeps every window in its portrait slot
+# (tools/chrome-slot-window.mjs watch; policy in docs/chrome-window-visibility.md). Started detached by
+# bin/win-chrome-ensure; exits by itself when no live owner marker remains, so it never outlives the session.
+# A healer that ends while Chrome still answers is started again after a pause, for as long as an owner lives.
+# If Chrome vanishes while an owner is still alive, it relaunches it with bin/win-chrome-ensure --relaunch, at most 3 attempts in
+# the watcher's life, then gives up and logs. A refusal ends the watcher after a deliberate bin/win-chrome-kill or when no live owner
+# is left; if only the owner it asked for has left, it asks again for another. The watcher never kills
+# Chrome. Opt out of the relaunch with WIN_CHROME_RELAUNCH=0 (read from the environment of the ensure that started the watcher).
+# Safe to call repeatedly: a second instance finds the lock held and exits 0. Opt out with WIN_CHROME_WATCH=0 (checked by the caller).
+# Usage: bin/win-chrome-watch <http-cdp-url> [interval-seconds]
+set -u
+for arg in "$@"; do [[ $arg == --help || $arg == -h ]] && { printf 'Usage: bin/win-chrome-watch <http-cdp-url> [interval-seconds]\nexit: 0 finished or another watcher already runs, 64 usage, 69 node missing\n'; exit 0; }; done
+url=${1:-}; every=${2:-2}
+[[ -n $url ]] || { echo 'usage: bin/win-chrome-watch <http-cdp-url> [interval-seconds]' >&2; exit 64; }
+here=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd -P); repo=$here/..
+owners=/tmp/wsl-windows-bridge-chrome-owners
+exec 9>/tmp/wsl-windows-bridge-chrome-watch.lock
+/usr/bin/flock -n 9 || exit 0
+command -v node >/dev/null || { echo "win-chrome-watch: node missing" >&2; exit 69; }
+live_owner() { local m; for m in "$owners"/*; do [[ -e $m && ${m##*/} =~ ^[0-9]+$ ]] && kill -0 "${m##*/}" 2>/dev/null && { echo "${m##*/}"; return 0; }; done; return 1; }
+log() { printf '%s win-chrome-watch: %s\n' "$(date -Is)" "$*" >&2; }
+np=''
+trap '[[ -n $np ]] && kill "$np" 2>/dev/null' EXIT
+trap 'exit 0' INT TERM   # exit, so a stopped watcher never goes on to relaunch
+attempts=0
+while :; do
+  node "$repo/tools/chrome-slot-window.mjs" watch "$url" "$every" 9>&- &
+  np=$!
+  while kill -0 "$np" 2>/dev/null; do
+    sleep 5
+    live_owner >/dev/null || exit 0
+  done
+  # The healer ended by itself. While Chrome still answers that was an error of the healer's: start it again after a pause.
+  # Relaunch only a Chrome that no longer answers, for an owner that is still alive.
+  failed=0
+  while :; do
+    if /usr/bin/curl -s -o /dev/null -m 2 "$url/json/version"; then
+      live_owner >/dev/null || exit 0
+      # the pause, unless a failed relaunch has just paused
+      (( failed )) || sleep 5
+      break
+    fi
+    [[ ${WIN_CHROME_RELAUNCH:-1} != 0 ]] || exit 0
+    owner=$(live_owner) || exit 0
+    (( attempts < 3 )) || { log "Chrome is gone; giving up after $attempts relaunch attempts"; exit 0; }
+    attempts=$((attempts + 1))
+    # this process can outlive the session whose interop socket it inherited
+    [[ -S ${WSL_INTEROP-} ]] || unset WSL_INTEROP
+    # WIN_CHROME_WATCH=0: this is the watcher. 9>&-: the launched Chrome must not hold the watcher's lock.
+    if out=$(WIN_CHROME_WATCH=0 "$here/win-chrome-ensure" --owner-pid "$owner" --relaunch </dev/null 9>&-); then
+      url=$(jq -r .cdp_url <<<"$out")
+      log "Chrome was gone; relaunched for owner $owner (attempt $attempts of 3)"
+      break
+    fi
+    reason=$(jq -r .reason <<<"$out")
+    log "relaunch attempt $attempts of 3 for owner $owner failed: ${reason:-no reason given}"
+    if [[ $reason == relaunch_refused ]]; then
+      # a deliberate kill, or this owner left: go on only for another live one
+      [[ ! -e $owners.killed ]] && live_owner >/dev/null || exit 0
+    fi
+    failed=1
+    sleep 5
+  done
+done

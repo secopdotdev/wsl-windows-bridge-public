@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+
+set -u
+
+# Keep `&` literal in ${var//pattern/replacement} replacements (bash 5.2; see bin/win-launch).
+shopt -u patsub_replacement 2>/dev/null || :
+
+usage() {
+  printf 'Usage: bin/win-kill --pid PID --image-name NAME --start-time TIME\n' >&2
+}
+
+fail_prerequisite() {
+  printf 'bin/win-kill: required executable is missing or unusable: %s\n' "$1" >&2
+  exit 69
+}
+
+if [[ "${1-}" == '--help' || "${1-}" == '-h' ]]; then
+  cat <<'HELP'
+Usage: bin/win-kill --pid PID --image-name NAME --start-time TIME
+Kills that process tree only if all three still match (take them from bin/win-launch).
+TIME is the UTC round-trip form, e.g. 2026-08-16T04:28:56.7213930Z
+exit: 0 killed, 4 not found, 5 identity mismatch, 6 taskkill failed, 64 usage, 69/74 wrapper
+HELP
+  exit 0
+fi
+
+target_pid=''
+image_name=''
+start_time=''
+
+while (( $# > 0 )); do
+  case "$1" in
+    --pid)
+      target_pid=${2-}
+      shift 2 || { usage; exit 64; }
+      ;;
+    --image-name)
+      image_name=${2-}
+      shift 2 || { usage; exit 64; }
+      ;;
+    --start-time)
+      start_time=${2-}
+      shift 2 || { usage; exit 64; }
+      ;;
+    *)
+      usage
+      exit 64
+      ;;
+  esac
+done
+
+if [[ -z "$target_pid" || -z "$image_name" || -z "$start_time" ]]; then
+  usage
+  exit 64
+fi
+
+script_dir=$(
+  CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P
+) || {
+  printf 'bin/win-kill: could not resolve script directory\n' >&2
+  exit 69
+}
+readonly script_dir
+# Test-only override seam: unset in normal operation.
+readonly win_pwsh="${WIN_KILL_PWSH_OVERRIDE:-$script_dir/win-pwsh}"
+
+for required_path in \
+  "$win_pwsh" \
+  /usr/bin/jq
+do
+  [[ -x "$required_path" ]] || fail_prerequisite "$required_path"
+done
+
+if [[ ! "$target_pid" =~ ^[0-9]+$ || ${#target_pid} -gt 10 ]] ||
+   (( 10#$target_pid < 1 || 10#$target_pid > 2147483647 ))
+then
+  printf 'bin/win-kill: --pid must be a decimal integer from 1 through 2147483647\n' >&2
+  usage
+  exit 64
+fi
+target_pid=$((10#$target_pid))
+readonly target_pid
+
+if [[ ! "$image_name" =~ ^[A-Za-z0-9._-]+$ || ${#image_name} -gt 255 ]]; then
+  printf 'bin/win-kill: --image-name must be a bare Windows executable filename (e.g. Notepad.exe)\n' >&2
+  usage
+  exit 64
+fi
+readonly image_name
+
+# Anchored at both ends: exactly the UTC round-trip shape bin/win-launch emits.
+if [[ ! "$start_time" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,7})?Z$ ]]; then
+  printf 'bin/win-kill: --start-time must be a UTC ISO-8601 timestamp (e.g. 2026-08-16T04:28:56.7213930Z)\n' >&2
+  usage
+  exit 64
+fi
+readonly start_time
+
+read -r -d '' powershell_kill <<'POWERSHELL' || :
+$ErrorActionPreference = 'Stop'
+$targetPid = [int]'__WK_PID__'
+$expectedImage = '__WK_IMAGE__'
+$expectedStart = '__WK_START__'
+
+$current = Get-CimInstance Win32_Process -Filter "ProcessId=$targetPid" -ErrorAction SilentlyContinue
+
+if ($null -eq $current) {
+  [pscustomobject][ordered]@{ killed = $false; reason = 'not_found' } | ConvertTo-Json -Compress
+  exit 4
+}
+
+$currentStart = $current.CreationDate.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture)
+
+if ($current.Name -ne $expectedImage -or $currentStart -ne $expectedStart) {
+  [pscustomobject][ordered]@{
+    killed = $false
+    reason = 'identity_mismatch'
+    actual_image_name = [string]$current.Name
+    actual_start_time = $currentStart
+  } | ConvertTo-Json -Compress
+  exit 5
+}
+
+& "C:\Windows\System32\taskkill.exe" /PID $targetPid /F /T | Out-Null
+$taskkillExit = $LASTEXITCODE
+
+if ($taskkillExit -ne 0) {
+  [pscustomobject][ordered]@{ killed = $false; reason = "taskkill_exit_$taskkillExit" } | ConvertTo-Json -Compress
+  exit 6
+}
+
+[pscustomobject][ordered]@{ killed = $true; reason = 'ok' } | ConvertTo-Json -Compress
+exit 0
+POWERSHELL
+readonly powershell_kill
+
+escaped_pid=${target_pid//\'/\'\'}
+escaped_image=${image_name//\'/\'\'}
+escaped_start=${start_time//\'/\'\'}
+
+script=${powershell_kill//__WK_PID__/$escaped_pid}
+script=${script//__WK_IMAGE__/$escaped_image}
+script=${script//__WK_START__/$escaped_start}
+
+envelope=$("$win_pwsh" -Command "$script") || {
+  wrapper_status=$?
+  printf 'bin/win-kill: win-pwsh wrapper invocation failed exit=%s\n' "$wrapper_status" >&2
+  exit 74
+}
+
+if ! /usr/bin/jq -e \
+    'type == "object" and
+     (keys | sort == ["exit_code","stderr","stdout"]) and
+     (.exit_code | type == "number") and
+     (.stdout | type == "string") and
+     (.stderr | type == "string")' \
+    <<<"$envelope" >/dev/null
+then
+  printf 'bin/win-kill: wrapper_envelope_invalid\n' >&2
+  exit 74
+fi
+
+envelope_stderr=$(/usr/bin/jq -r '.stderr' <<<"$envelope")
+if /usr/bin/grep -Fq 'UtilBindVsockAnyPort' <<<"$envelope_stderr" &&
+   /usr/bin/grep -Fq 'socket failed 1' <<<"$envelope_stderr"
+then
+  printf 'bin/win-kill: host_interop_denied\n%s\n' "$envelope_stderr" >&2
+  exit 69
+fi
+
+child_exit=$(/usr/bin/jq -r '.exit_code' <<<"$envelope")
+
+case "$child_exit" in
+  0|4|5|6)
+    if ! result_json=$(/usr/bin/jq -cer '.stdout | fromjson' <<<"$envelope"); then
+      printf 'bin/win-kill: result_json_parse_failed\n' >&2
+      exit 74
+    fi
+
+    if ! /usr/bin/jq -e \
+        '(.killed | type == "boolean") and
+         (.reason | type == "string") and
+         (if .reason == "identity_mismatch"
+          then (.actual_image_name | type == "string") and (.actual_start_time | type == "string")
+          else true end)' \
+        <<<"$result_json" >/dev/null
+    then
+      printf 'bin/win-kill: result_shape_invalid\n' >&2
+      exit 74
+    fi
+
+    printf '%s\n' "$result_json"
+    exit "$child_exit"
+    ;;
+  *)
+    captured_error=$(/usr/bin/jq -r '.stderr | gsub("[\\r\\n]+$"; "")' <<<"$envelope")
+    printf 'bin/win-kill: unexpected_exit_%s:%s\n' "$child_exit" "${captured_error:-no_stderr}" >&2
+    exit 74
+    ;;
+esac

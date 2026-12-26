@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# playwright-mcp-windows — starts @playwright/mcp against the shared Windows Chrome instance.
+# Resolves the NAT host address live (never hardcoded) and uses win-chrome-ensure so
+# multiple callers share one Chrome instance rather than each paying its startup cost.
+#
+# Used as the `command` of an inline `mcpServers` entry in the on-demand subagent
+# `browser-playwright-sonnet` (bin/onboard-browser installs it). Absolute path required (no ${HOME}
+# expansion in inline servers). Browser tools exist only inside that subagent, never in the main
+# session.
+# Usage: no arguments needed; Claude Code calls this directly as the MCP server.
+
+set -euo pipefail
+for arg in "$@"; do [[ $arg == --help || $arg == -h ]] && { printf 'Usage: bin/playwright-mcp-windows [--mode scrap|real] [--hold KEY8HEX]\nMCP server (stdio) driving Windows Chrome; started by an MCP client.\nexit: 0 server ended, 64 usage, 69 prerequisite or Chrome not available, 130/143 stopped by signal; otherwise the status of win-chrome-ensure (5 not ready, 74 internal) or of the server\n'; exit 0; }; done
+
+# Pinned, overridable. Tested: tools/list on @playwright/mcp@0.0.83 = 25 tools incl.
+# browser_run_code_unsafe (verified at runtime 2026-10-28). On every bump re-run
+# `node tools/mcp-measure.mjs list` and check the agent files' tool allowlists/disallowedTools still match.
+PW_MCP_VERSION="${PW_MCP_VERSION:-0.0.83}"
+
+SCRIPT_DIR="$(cd "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
+OWNER_PID="$$"
+CHILD_PID=""
+# A marker under this PID is how ensure records that we own a Chrome; one it refused or spared has none.
+OWNER_MARKER="${WIN_CHROME_OWNERS_DIR_OVERRIDE:-/tmp/wsl-windows-bridge-chrome-owners}/$OWNER_PID"
+MODE="${CHROME_MODE:-scrap}"   # scrap = disposable automation profile; real = operator's signed-in Chrome
+HOLD_KEY=""   # real mode only: attach to the per-project held connection (bin/win-chrome-real-hold) instead of opening a new one
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mode) MODE="${2:-}"; shift 2 || { echo '{"error":"--mode needs a value"}' >&2; exit 64; } ;;
+    --hold) HOLD_KEY="${2:-}"; shift 2 || { echo '{"error":"--hold needs a value"}' >&2; exit 64; } ;;
+    *) echo '{"error":"unknown argument"}' >&2; exit 64 ;;
+  esac
+done
+[[ "$MODE" == "scrap" || "$MODE" == "real" ]] || { echo '{"error":"--mode must be scrap or real"}' >&2; exit 64; }
+[[ -z "$HOLD_KEY" || ( "$MODE" == "real" && "$HOLD_KEY" =~ ^[0-9a-f]{8}$ ) ]] || { echo '{"error":"--hold needs --mode real and an 8-hex key"}' >&2; exit 64; }
+
+# npx is resolved once, to an absolute path, before Chrome is touched (WIN_MCP_NPX names one outright). A Windows
+# npx would run the server under Windows node, which cannot use this WSL stdio/endpoint setup.
+NPX="${WIN_MCP_NPX:-$(command -v npx || true)}"
+case "$NPX $(readlink -m -- "${NPX:-/nonexistent}")" in
+  /mnt/[a-z]/*|*" /mnt/"[a-z]/*|*.cmd\ *|*.cmd|*.exe\ *|*.exe) printf '{"error":"npx_is_windows","npx":"%s"}\n' "$NPX" >&2; exit 69 ;;
+esac
+[[ "$NPX" == /* && -x "$NPX" ]] || { echo '{"error":"npx_not_found"}' >&2; exit 69; }
+PATH="$(dirname -- "$NPX"):$PATH"   # npx starts with "env node": use the node installed beside it
+
+_cleanup() {
+  trap '' INT TERM   # a second signal must not abort the release half-way
+  if [[ -n "$CHILD_PID" ]]; then
+    # The server runs in its own process group (setsid): signal the whole group, so a grandchild that outlives
+    # npx goes too. SIGKILL after ~5s for one that ignores TERM.
+    kill -TERM -- "-$CHILD_PID" 2>/dev/null || true
+    for _ in {1..25}; do kill -0 -- "-$CHILD_PID" 2>/dev/null || break; sleep 0.2; done
+    kill -KILL -- "-$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+    CHILD_PID=""
+  fi
+  [[ "$MODE" == "scrap" && -e "$OWNER_MARKER" ]] && "$REPO/bin/win-chrome-kill" --owner-pid "$OWNER_PID" 2>/dev/null || true
+}
+trap _cleanup EXIT
+trap 'exit 130' INT   # exit, so a signal during ensure never goes on to start the server
+trap 'exit 143' TERM
+
+# @playwright/mcp unconditionally runs browser.bind(), publishing a Unix socket (/tmp/pw-*) and a
+# registry entry (~/.cache/ms-playwright/b) that any same-user process can use to piggyback on this
+# session. In real mode that session is the operator's signed-in Chrome, so move both into a
+# private 0700 per-process dir that is deleted on exit. (PWTEST_* are Playwright-internal vars.)
+if [[ "$MODE" == "real" ]]; then
+  # The pinned server also reads PLAYWRIGHT_MCP_* env vars (caps, unrestricted file access, cdp endpoint, extension, config);
+  # a subagent's inline server inherits the session env, so never let it reconfigure the signed-in session.
+  while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep '^PLAYWRIGHT_MCP_' || true)
+  if [[ -z "$HOLD_KEY" ]]; then
+    PW_PRIVATE="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/pwmcp.XXXXXX")"
+    chmod 700 "$PW_PRIVATE"
+    export PWTEST_SOCKETS_DIR="$PW_PRIVATE/s" PWTEST_SERVER_REGISTRY="$PW_PRIVATE/r"
+    mkdir -m 700 "$PWTEST_SOCKETS_DIR" "$PWTEST_SERVER_REGISTRY"
+    trap '_cleanup; rm -rf "$PW_PRIVATE"' EXIT   # INT/TERM still exit, which runs this
+  fi
+fi
+
+# Held real mode: the holder owns the one approved Chrome connection; this MCP only attaches to its bound browser, so Chrome shows no prompt.
+if [[ -n "$HOLD_KEY" ]]; then
+  HOLD_OUT="$("$REPO/bin/win-chrome-real-hold" ensure "$HOLD_KEY" --wait "${WIN_CHROME_REAL_HOLD_WAIT:-20}" </dev/null)" || { printf '%s\n' "$HOLD_OUT" >&2; exit 69; }
+  export PWTEST_SOCKETS_DIR="$(printf '%s' "$HOLD_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['sockets_dir'])")"
+  export PWTEST_SERVER_REGISTRY="$(printf '%s' "$HOLD_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['registry_dir'])")"
+  HOLD_NAME="$(printf '%s' "$HOLD_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['name'])")"
+  /usr/bin/setsid "$NPX" "@playwright/mcp@${PW_MCP_VERSION}" --endpoint "$HOLD_NAME" <&0 &
+  CHILD_PID=$!
+  # Refresh the holder's idle stamp while this MCP lives, so the idle TTL never ends the holder under an active session.
+  HOLD_STAMP="$(dirname "$PWTEST_SOCKETS_DIR")/stamp"
+  ( while kill -0 "$CHILD_PID" 2>/dev/null; do touch -- "$HOLD_STAMP"; sleep "${WIN_CHROME_REAL_HOLD_REFRESH:-60}"; done ) </dev/null >/dev/null 2>&1 &
+  wait "$CHILD_PID"
+  exit $?
+fi
+
+# Ensure Chrome is reachable and get its endpoint (scrap: CDP http URL; real: ws URL, never killed on exit)
+if [[ "$MODE" == "real" ]]; then
+  ENSURE_OUT="$("$REPO/bin/win-chrome-real" </dev/null)" || { printf '%s\n' "$ENSURE_OUT" >&2; exit 69; }
+  CDP_URL="$(printf '%s' "$ENSURE_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['ws_url'])")"
+else
+  ENSURE_OUT="$("$REPO/bin/win-chrome-ensure" --owner-pid "$OWNER_PID" </dev/null)" || { rc=$?; printf '%s\n' "$ENSURE_OUT" >&2; exit "$rc"; }
+  CDP_URL="$(printf '%s' "$ENSURE_OUT" | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(1) if not d.get('ready') else print(d['cdp_url'])")"
+fi
+
+if [[ -z "$CDP_URL" ]]; then
+  echo '{"error":"no endpoint returned"}' >&2
+  exit 69
+fi
+
+# Start playwright MCP server against Windows Chrome CDP endpoint.
+# <&0: explicitly inherit stdin — background processes in non-interactive shells get /dev/null
+# on stdin by default, causing the MCP server to see EOF immediately and exit. <&0 forwards
+# the parent's stdin (the Claude Code pipe) to the child process.
+# Not exec'd: trap must fire on exit to release ownership marker and kill Chrome.
+# Scrap mode adds --isolated: with --cdp-endpoint, Playwright MCP otherwise drives browser.contexts()[0], the one default context
+# every agent shares (tabs visible/closable across agents). --isolated gives this session its own context (proven by
+# tests/test-mcp-context-isolation.sh). Real mode must NOT: it needs the signed-in default context.
+if [[ "$MODE" == "real" ]]; then ISO_FLAG=(); else ISO_FLAG=(--isolated); fi
+/usr/bin/setsid "$NPX" "@playwright/mcp@${PW_MCP_VERSION}" --cdp-endpoint "$CDP_URL" "${ISO_FLAG[@]}" <&0 &
+CHILD_PID=$!
+wait "$CHILD_PID"

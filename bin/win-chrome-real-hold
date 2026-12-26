@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# win-chrome-real-hold — keep ONE approved connection to the operator's real Chrome alive per project key, so agents attach
+# without a new Chrome Allow prompt. Chrome prompts once per new debug connection; the holder (tools/browser-real-agent/holder.mjs)
+# owns that one connection and publishes it as a Playwright bound browser on a private 0700 socket dir. Each agent's MCP then runs
+# `@playwright/mcp --endpoint <name>` (bin/playwright-mcp-windows --mode real --hold <key>) and opens no Chrome connection.
+#
+#   win-chrome-real-hold ensure <key> [--wait SECONDS]   start the holder if needed (operator clicks Allow once); default wait 20
+#   win-chrome-real-hold status <key>
+#   win-chrome-real-hold stop   <key>
+# <key>: 8 hex chars (bin/install-browser-real-agent derives it from the project path). One JSON envelope on stdout.
+# Env: WIN_CHROME_REAL_HOLD_TTL idle seconds before the holder exits (default 43200 = 12 h; a wrapper start refreshes it).
+#      WIN_CHROME_REAL_HOLD_ENDPOINT test-only: connect here instead of bin/win-chrome-real (e.g. the scrap Chrome, no prompt).
+# Security: while a holder lives, any process of this Unix user that can read the socket dir can drive the signed-in Chrome with no
+# prompt. That is the control Chrome's prompt provides, traded away on purpose; the 0700 dir, the idle TTL and `stop` bound it.
+# Durability ceiling: a Chrome restart, Windows reboot, WSL shutdown or the TTL ends the holder; the next ensure needs one click.
+set -u
+for arg in "$@"; do [[ $arg == --help || $arg == -h ]] && { printf 'Usage: bin/win-chrome-real-hold ensure|status|stop <key8hex> [--wait SECONDS]\nexit: 0 done, 64 usage or bad TTL, 69 no real Chrome or the holder failed, 70 holder or npm dependency missing, 73 unsafe state directory, 75 waiting for the operator to click Allow\n'; exit 0; }; done
+exec </dev/null
+here=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd -P) || exit 69
+repo="$here/.."
+HOLDER="$repo/tools/browser-real-agent/holder.mjs"
+TTL=${WIN_CHROME_REAL_HOLD_TTL:-43200}
+
+out() { jq -cn "$@"; }
+fail() { out --arg r "$1" --arg d "${2-}" '{ready:false,reason:$r,detail:$d}'; exit "${3:-5}"; }
+usage() { printf 'Usage: bin/win-chrome-real-hold ensure|status|stop <key8hex> [--wait SECONDS]\n' >&2; exit 64; }
+
+cmd=${1-}; key=${2-}; shift 2 2>/dev/null || usage
+[[ $cmd == ensure || $cmd == status || $cmd == stop ]] || usage
+[[ $key =~ ^[0-9a-f]{8}$ ]] || usage
+wait_s=20
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --wait) [[ ${2-} =~ ^[0-9]+$ ]] || usage; wait_s=$2; shift 2 ;;
+    *) usage ;;
+  esac
+done
+[[ $TTL =~ ^[0-9]+$ && $TTL -gt 0 ]] || fail bad_ttl "WIN_CHROME_REAL_HOLD_TTL must be a positive integer" 64
+
+uid=$(id -u)
+dir="/tmp/pwh-$uid-$key"   # short on purpose: AF_UNIX paths max ~108 bytes
+name="real-$key"
+
+check_dir() {
+  [[ -d $dir && ! -L $dir ]] || return 1
+  [[ "$(stat -c '%u %a' -- "$dir")" == "$uid 700" ]]
+}
+alive() {  # pid file names a live holder (cmdline check guards against pid reuse)
+  local p; p=$(cat -- "$dir/pid" 2>/dev/null) || return 1
+  [[ $p =~ ^[0-9]+$ ]] && [[ -r /proc/$p/cmdline ]] && tr '\0' ' ' < "/proc/$p/cmdline" | grep -q -- 'holder.mjs'
+}
+is_ready() { [[ -s $dir/ready ]] && alive && compgen -G "$dir/s/browser/*.sock" >/dev/null; }
+clean_state() { rm -rf -- "$dir/s" "$dir/r"; rm -f -- "$dir/ready" "$dir/pid"; }
+ready_envelope() {
+  touch -- "$dir/stamp"
+  out --arg n "$name" --arg s "$dir/s" --arg r "$dir/r" --arg p "$(cat "$dir/pid")" \
+    '{ready:true,name:$n,sockets_dir:$s,registry_dir:$r,holder_pid:($p|tonumber)}'
+}
+
+if [[ -e $dir ]] && ! check_dir; then fail unsafe_state_dir "$dir must be a real directory owned by uid $uid with mode 700" 73; fi
+
+case $cmd in
+  status)
+    [[ -d $dir ]] || { out '{running:false,ready:false}'; exit 0; }
+    r=false; is_ready && r=true
+    a=false; alive && a=true
+    idle=$(( $(date +%s) - $(stat -c %Y -- "$dir/stamp" 2>/dev/null || echo 0) ))
+    out --argjson a "$a" --argjson r "$r" --argjson i "$idle" '{running:$a,ready:$r,idle_seconds:$i}'
+    ;;
+  stop)
+    if [[ -d $dir ]]; then
+      if alive; then
+        p=$(cat "$dir/pid"); kill -TERM "$p" 2>/dev/null
+        for _ in $(seq 1 50); do alive || break; sleep 0.1; done
+        alive && { kill -KILL "$p" 2>/dev/null; sleep 0.2; }
+      fi
+      clean_state
+    fi
+    out '{stopped:true}'
+    ;;
+  ensure)
+    [[ -f $HOLDER ]] || fail holder_missing "$HOLDER" 70
+    [[ -d $repo/node_modules/playwright-core ]] || fail playwright_core_missing "run npm ci in $repo" 70
+    umask 077
+    [[ -d $dir ]] || mkdir -m 700 -- "$dir" 2>/dev/null || true
+    check_dir || fail unsafe_state_dir "$dir" 73
+    (
+      flock -w 60 9 || exit 75
+      if is_ready; then exit 0; fi
+      if alive; then exit 0; fi          # another ensure already started it and the operator has not clicked yet
+      clean_state
+      mkdir -m 700 -- "$dir/s" "$dir/r"
+      if [[ -n ${WIN_CHROME_REAL_HOLD_ENDPOINT-} ]]; then ep=$WIN_CHROME_REAL_HOLD_ENDPOINT
+      else
+        env_json=$("$here/win-chrome-real" </dev/null) || { printf '%s\n' "$env_json" > "$dir/probe.err"; exit 69; }
+        ep=$(printf '%s' "$env_json" | jq -er '.ws_url') || exit 69
+      fi
+      touch -- "$dir/stamp"
+      PWTEST_SOCKETS_DIR="$dir/s" PWTEST_SERVER_REGISTRY="$dir/r" \
+        setsid nohup node "$HOLDER" "$ep" "$dir" "$name" "$TTL" >>"$dir/holder.out" 2>&1 9>&- &
+      # pid file is written by the holder itself; wait for it so alive() is truthful for the next caller
+      for _ in $(seq 1 50); do [[ -s $dir/pid ]] && break; sleep 0.1; done
+    ) 9>"$dir/lock"
+    rc=$?
+    [[ $rc -eq 0 ]] || { [[ -s $dir/probe.err ]] && { cat "$dir/probe.err"; exit 69; }; fail hold_start_failed "rc=$rc" 69; }
+    end=$((SECONDS + wait_s))
+    while (( SECONDS < end )); do
+      is_ready && { ready_envelope; exit 0; }
+      alive || break
+      sleep 0.3
+    done
+    is_ready && { ready_envelope; exit 0; }
+    if alive; then fail awaiting_allow "the operator must click Allow in Chrome; the holder keeps waiting (up to 180 s), so the next ensure succeeds without another prompt" 75; fi
+    fail holder_exited "$(tail -n 1 "$dir/holder.log" 2>/dev/null)" 69
+    ;;
+esac

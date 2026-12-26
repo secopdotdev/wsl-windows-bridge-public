@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# chrome-devtools-mcp-windows — starts chrome-devtools-mcp against the shared Windows Chrome.
+# Parallel to playwright-mcp-windows: same shared instance, same ownership registry.
+#
+# Used as the `command` of an inline `mcpServers` entry in the on-demand subagent
+# `browser-cdp-sonnet` (bin/onboard-browser installs it). Absolute path required (no ${HOME}
+# expansion in inline servers). Browser tools exist only inside that subagent, never in the main
+# session.
+
+set -euo pipefail
+for arg in "$@"; do [[ $arg == --help || $arg == -h ]] && { printf 'Usage: bin/chrome-devtools-mcp-windows [--mode scrap|real] [--isolated]\nMCP server (stdio) driving Windows Chrome; started by an MCP client.\n--isolated (scrap mode only): the session gets its own browser context through a filtering proxy. It does not see other\nsessions tabs or cookies, starts logged out, and cannot record a performance trace.\nexit: 0 server ended, 64 usage, 69 prerequisite, proxy or Chrome not available, 130/143 stopped by signal; otherwise the status of win-chrome-ensure (5 not ready, 74 internal) or of the server\n'; exit 0; }; done
+
+# Pinned, overridable. Tested: chrome-devtools-mcp@1.12.0 = 32 tools (verified at runtime 2026-10-28).
+# On every bump re-run `node tools/mcp-measure.mjs list` and check the agent files' tool allowlists/disallowedTools still match.
+CDP_MCP_VERSION="${CDP_MCP_VERSION:-1.12.0}"
+
+SCRIPT_DIR="$(cd "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
+OWNER_PID="$$"
+CHILD_PID=""
+PROXY_PID=""
+# A marker under this PID is how ensure records that we own a Chrome; one it refused or spared has none.
+OWNER_MARKER="${WIN_CHROME_OWNERS_DIR_OVERRIDE:-/tmp/wsl-windows-bridge-chrome-owners}/$OWNER_PID"
+MODE="${CHROME_MODE:-scrap}"   # scrap = disposable automation profile; real = operator's signed-in Chrome
+# --isolated may stand anywhere; a near miss (--isolated=true) is refused rather than silently running unisolated.
+ISOLATED=0
+ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    --isolated) ISOLATED=1 ;;
+    --isolat*) echo '{"error":"the flag is --isolated, without a value"}' >&2; exit 64 ;;
+    *) ARGS+=("$arg") ;;
+  esac
+done
+set -- ${ARGS[@]+"${ARGS[@]}"}
+if [[ "${1:-}" == "--mode" ]]; then MODE="${2:-}"; fi
+[[ "$MODE" == "scrap" || "$MODE" == "real" ]] || { echo '{"error":"--mode must be scrap or real"}' >&2; exit 64; }
+(( ! ISOLATED )) || [[ "$MODE" == "scrap" ]] || { echo '{"error":"--isolated needs scrap mode"}' >&2; exit 64; }
+
+# npx is resolved once, to an absolute path, before Chrome is touched (WIN_MCP_NPX names one outright). A Windows
+# npx would run the server under Windows node, which cannot use this WSL stdio/endpoint setup.
+NPX="${WIN_MCP_NPX:-$(command -v npx || true)}"
+case "$NPX $(readlink -m -- "${NPX:-/nonexistent}")" in
+  /mnt/[a-z]/*|*" /mnt/"[a-z]/*|*.cmd\ *|*.cmd|*.exe\ *|*.exe) printf '{"error":"npx_is_windows","npx":"%s"}\n' "$NPX" >&2; exit 69 ;;
+esac
+[[ "$NPX" == /* && -x "$NPX" ]] || { echo '{"error":"npx_not_found"}' >&2; exit 69; }
+PATH="$(dirname -- "$NPX"):$PATH"   # npx starts with "env node": use the node installed beside it
+
+_cleanup() {
+  trap '' INT TERM   # a second signal must not abort the release half-way
+  if [[ -n "$CHILD_PID" ]]; then
+    # The server runs in its own process group (setsid): signal the whole group, so a grandchild that outlives
+    # npx goes too. SIGKILL after ~5s for one that ignores TERM.
+    kill -TERM -- "-$CHILD_PID" 2>/dev/null || true
+    for _ in {1..25}; do kill -0 -- "-$CHILD_PID" 2>/dev/null || break; sleep 0.2; done
+    kill -KILL -- "-$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+    CHILD_PID=""
+  fi
+  if [[ -n "$PROXY_PID" ]]; then
+    # After the server: the proxy disposes the session's browser context, then exits (it gives Chrome 2s).
+    kill -TERM "$PROXY_PID" 2>/dev/null || true
+    for _ in {1..15}; do kill -0 "$PROXY_PID" 2>/dev/null || break; sleep 0.2; done
+    kill -KILL "$PROXY_PID" 2>/dev/null || true
+    PROXY_PID=""
+  fi
+  [[ "$MODE" == "scrap" && -e "$OWNER_MARKER" ]] && "$REPO/bin/win-chrome-kill" --owner-pid "$OWNER_PID" 2>/dev/null || true
+}
+trap _cleanup EXIT
+trap 'exit 130' INT   # exit, so a signal during ensure never goes on to start the server
+trap 'exit 143' TERM
+
+# Ensure Chrome is reachable and get its endpoint (scrap: CDP http URL; real: ws URL, never killed on exit)
+if [[ "$MODE" == "real" ]]; then
+  ENSURE_OUT="$("$REPO/bin/win-chrome-real" </dev/null)" || { printf '%s\n' "$ENSURE_OUT" >&2; exit 69; }
+  CDP_URL="$(printf '%s' "$ENSURE_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['ws_url'])")"
+else
+  ENSURE_OUT="$("$REPO/bin/win-chrome-ensure" --owner-pid "$OWNER_PID" </dev/null)" || { rc=$?; printf '%s\n' "$ENSURE_OUT" >&2; exit "$rc"; }
+  CDP_URL="$(printf '%s' "$ENSURE_OUT" | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(1) if not d.get('ready') else print(d['cdp_url'])")"
+fi
+
+if [[ -z "$CDP_URL" ]]; then
+  echo '{"error":"no endpoint returned"}' >&2
+  exit 69
+fi
+
+# --isolated: the server talks to a filtering proxy that gives this session its own browser context. Fail closed: without a
+# proxy endpoint there is no server, and never one on the shared browser.
+if (( ISOLATED )); then
+  exec {PROXY_OUT}< <(exec node "$REPO/tools/cdp-context-proxy.mjs" "$CDP_URL" --owner-pid "$OWNER_PID" </dev/null)
+  PROXY_PID=$!
+  IFS= read -r -t 15 -u "$PROXY_OUT" CDP_URL || CDP_URL=""
+  [[ "$CDP_URL" =~ ^ws://[^[:space:]]+/[0-9a-f]{48}$ ]] || { echo '{"error":"devtools_proxy_failed"}' >&2; exit 69; }
+fi
+
+# Start chrome-devtools-mcp server against Windows Chrome CDP endpoint.
+# --browserUrl connects to an already-running instance (never --userDataDir or --executablePath
+# alongside this flag — those conflict with attaching; cited: chrome-devtools-mcp CLI docs).
+# <&0: explicitly inherit stdin (see playwright-mcp-windows for the reason).
+if [[ "$MODE" == "real" ]] || (( ISOLATED )); then ENDPOINT_FLAG=(--wsEndpoint "$CDP_URL"); else ENDPOINT_FLAG=(--browserUrl "$CDP_URL"); fi
+# Google usage statistics and CrUX URL lookups are on by default in the server; a local bridge needs neither.
+/usr/bin/setsid "$NPX" "chrome-devtools-mcp@${CDP_MCP_VERSION}" "${ENDPOINT_FLAG[@]}" --no-usage-statistics --no-performance-crux <&0 &
+CHILD_PID=$!
+wait "$CHILD_PID"

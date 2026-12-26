@@ -1,0 +1,315 @@
+#!/usr/bin/env bash
+#
+# Self-discovering, ref-counted, full-process-tree teardown for the shared automation Chrome
+# instance. Unlike bin/win-kill (which validates a caller-supplied PID+image-name+start-time
+# identity tuple sourced from a prior bin/win-launch call), Chrome has no such prior identity to
+# validate against -- it is launched directly by bin/win-chrome-ensure, not through
+# bin/win-launch. This script instead self-discovers the root chrome.exe process by matching
+# fixed, anchored CommandLine markers (the automation CDP port + profile dir). Anchoring matters:
+# an unanchored CommandLine match would also select the operator's own ordinary Chrome windows
+# (see "Known residual risk" in docs/kill-windows-chrome.md).
+#
+# Exactly one of --owner-pid PID or --force is required:
+#   --owner-pid PID   De-registers that owner marker (idempotent). If other owners remain
+#                     registered, Chrome is left running (not_last_owner) and win-pwsh/taskkill
+#                     are never invoked. Only proceeds to the actual kill once this caller is the
+#                     last remaining owner.
+#   --force           Skips the owner-registry check entirely and proceeds unconditionally --
+#                     the internal escape hatch bin/win-chrome-ensure's staleness sweep and the
+#                     test harness's forced teardown both need. It first waits up to 30 s for
+#                     the lock, so a launch in progress cannot bring Chrome back after it.
+#
+# OWNERS_DIR.killed records the deliberate stop: bin/win-chrome-ensure --relaunch (the watcher's
+# auto-relaunch) refuses while it exists; the next ordinary ensure removes it. It is written before
+# Windows is asked, and taken back only when the request never got there, so a PowerShell error or a
+# caller's timeout cannot lose it. A kill that fails therefore also leaves it: Chrome may stay up, and
+# if it dies later it stays down until a caller asks for it again.
+#
+# Every taskkill invocation in this script targets a specific ProcessId only -- never an
+# image-name-wide /IM flag -- matching bin/win-kill's own established rule.
+set -u
+
+usage() {
+  printf 'Usage: bin/win-chrome-kill --owner-pid PID | --force\n' >&2
+}
+
+for arg in "$@"; do [[ $arg == --help || $arg == -h ]] && { usage 2>&1; printf 'exit: 0 killed, 4 not found, 6 taskkill failed, 7 other owners remain (not killed), 64 usage, 69 prerequisite or lock, 74 internal\n'; exit 0; }; done
+
+fail_prerequisite() {
+  printf 'bin/win-chrome-kill: required executable is missing or unusable: %s\n' "$1" >&2
+  exit 69
+}
+
+owner_pid=''
+force=0
+
+while (( $# > 0 )); do
+  case "$1" in
+    --owner-pid)
+      owner_pid=${2-}
+      shift 2 || { usage; exit 64; }
+      ;;
+    --force)
+      force=1
+      shift
+      ;;
+    *)
+      usage
+      exit 64
+      ;;
+  esac
+done
+
+if { [[ -n "$owner_pid" ]] && (( force == 1 )); } ||
+   { [[ -z "$owner_pid" ]] && (( force == 0 )); }
+then
+  usage
+  exit 64
+fi
+
+script_dir=$(
+  CDPATH= cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd -P
+) || {
+  printf 'bin/win-chrome-kill: could not resolve script directory\n' >&2
+  exit 69
+}
+readonly script_dir
+readonly win_pwsh="$script_dir/win-pwsh"
+
+for required_path in \
+  "$win_pwsh" \
+  /usr/bin/jq
+do
+  [[ -x "$required_path" ]] || fail_prerequisite "$required_path"
+done
+
+if [[ -n "$owner_pid" ]]; then
+  if [[ ! "$owner_pid" =~ ^[0-9]+$ || ${#owner_pid} -gt 10 ]] ||
+     (( 10#$owner_pid < 1 || 10#$owner_pid > 2147483647 ))
+  then
+    printf 'bin/win-chrome-kill: --owner-pid must be a decimal integer from 1 through 2147483647\n' >&2
+    usage
+    exit 64
+  fi
+  owner_pid=$((10#$owner_pid))
+fi
+readonly owner_pid
+readonly force
+
+readonly CDP_PORT=19222
+readonly PROFILE_DIR='C:\tmp\playwright-chrome-profile'
+readonly OWNERS_DIR=/tmp/wsl-windows-bridge-chrome-owners
+readonly LOCK_FILE=/tmp/wsl-windows-bridge-chrome-owners.lock
+
+if (( force == 0 )); then
+  # Acquire the SAME lock bin/win-chrome-ensure uses (identical literal path) before
+  # touching the owners registry, closing a TOCTOU race that was reproduced
+  # empirically: this script removes the last owner marker and observes zero owners remaining,
+  # and before its taskkill lands bin/win-chrome-ensure's flock-protected reuse-or-launch section
+  # sees a live CDP port, adopts that instance, and registers a new owner -- whose Chrome is then
+  # killed out from under it. Locking here closes the window between this script's own
+  # "last owner departs" decision and that reuse-or-launch critical section
+  # claiming the same shared instance in between. Previously only the two MCP bridge scripts
+  # worked around this by pre-acquiring the lock themselves before calling this script -- any
+  # OTHER caller (this project's own test harness, chrome-drive-demo.mjs, a future
+  # doctrine-following agent) exercised the race unsynchronized. Locking here instead protects
+  # every caller uniformly, and the two bridge scripts' own outer flock wrapping was removed in
+  # the same change (see their own updated comments) -- flock is per-process, so a caller that
+  # already holds this lock and then invokes this script as a SEPARATE process would otherwise
+  # have its own acquisition attempt below contend with (not reenter) its own held lock,
+  # reliably timing out on every call (empirically confirmed live before this fix shipped).
+  #
+  # --force never reaches this block: it has no registry step and must not fail on a busy lock (see
+  # the elif below).
+  exec 200>"$LOCK_FILE" || {
+    printf 'bin/win-chrome-kill: could not open lock file: %s\n' "$LOCK_FILE" >&2
+    exit 74
+  }
+  if ! /usr/bin/flock -w 10 200; then
+    # Still release our own marker: a relaunch holding the lock looks for a live owner before it lets go.
+    rm -f -- "$OWNERS_DIR/$owner_pid"
+    /usr/bin/jq -cn '{killed:false,reason:"flock_timeout"}'
+    printf 'bin/win-chrome-kill: flock_timeout waiting 10s for %s\n' "$LOCK_FILE" >&2
+    exit 69
+  fi
+
+  # Idempotent deregistration -- succeeds even if the marker was already absent.
+  rm -f -- "$OWNERS_DIR/$owner_pid"
+
+  remaining_owners=0
+  if [[ -d "$OWNERS_DIR" ]]; then
+    for marker in "$OWNERS_DIR"/*; do
+      [[ -e "$marker" ]] || continue
+      remaining_owners=$((remaining_owners + 1))
+    done
+  fi
+
+  if (( remaining_owners > 0 )); then
+    /usr/bin/jq -cn --argjson n "$remaining_owners" \
+      '{killed:false,reason:"not_last_owner",remaining_owners:$n}'
+    exit 7
+  fi
+
+  # Lock deliberately held across the actual kill below, not released here -- releasing before
+  # the taskkill/PowerShell call would reopen the exact race this fix exists to close: a
+  # concurrent bin/win-chrome-ensure call could observe owners_remaining==0 and launch/claim a
+  # fresh instance in the window between this decision and the kill actually completing.
+  # Released implicitly when this process exits (fd 200 closes) -- same convention
+  # bin/win-chrome-ensure itself uses for its own early-exit paths.
+elif [[ ${WIN_CHROME_KILL_LOCK_HELD-} != 1 ]]; then
+  # --force: wait out a launch in progress (a watcher relaunch especially), but kill regardless in the end.
+  # bin/win-chrome-ensure's ownerless sweep already holds the lock and says so; waiting there would only stall it.
+  { exec 200>"$LOCK_FILE" && /usr/bin/flock -w 30 200; } ||
+    printf 'bin/win-chrome-kill: lock %s not free; killing anyway\n' "$LOCK_FILE" >&2
+fi
+
+read -r -d '' powershell_kill <<'POWERSHELL' || :
+$ErrorActionPreference = 'Stop'
+$Port = '__WCK_PORT__'
+$ProfileDir = '__WCK_PROFILE__'
+
+$root = Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" |
+  Where-Object {
+    $_.CommandLine -like "*--remote-debugging-port=$Port*" -and
+    $_.CommandLine -like "*--user-data-dir=$ProfileDir*"
+  } |
+  Sort-Object CreationDate |
+  Select-Object -First 1
+
+if ($null -eq $root) {
+  [Console]::Error.WriteLine("diag: no chrome.exe matched Port=$Port ProfileDir=$ProfileDir")
+  [pscustomobject][ordered]@{ killed = $false; reason = 'not_found' } | ConvertTo-Json -Compress
+  exit 4
+}
+
+# Log the exact kill target to stderr before taskkill runs, every time: if a wrong window is ever closed, this line is the record
+# of what was resolved (docs/kill-windows-chrome.md, "Known residual risk"). It only prints, it never guards or skips the kill.
+[Console]::Error.WriteLine("diag: resolved kill target ProcessId=$($root.ProcessId) ParentProcessId=$($root.ParentProcessId) CreationDate=$($root.CreationDate) CommandLine=$($root.CommandLine)")
+
+& "C:\Windows\System32\taskkill.exe" /PID $root.ProcessId /F /T | Out-Null
+$taskkillExit = $LASTEXITCODE
+
+if ($taskkillExit -ne 0) {
+  [pscustomobject][ordered]@{ killed = $false; reason = "taskkill_exit_$taskkillExit" } | ConvertTo-Json -Compress
+  exit 6
+}
+
+# Settle delay + bounded re-query loop: defends against a detached chrome_crashpad_handler.exe
+# (or any other straggler still matching the port+profile markers) surviving the tree-kill above.
+# Never unbounded -- at most 10 re-query iterations.
+Start-Sleep -Milliseconds 500
+
+$stragglersKilled = 0
+for ($i = 0; $i -lt 10; $i++) {
+  $stragglers = Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" |
+    Where-Object {
+      $_.CommandLine -like "*--remote-debugging-port=$Port*" -and
+      $_.CommandLine -like "*--user-data-dir=$ProfileDir*"
+    }
+  if (-not $stragglers) { break }
+  foreach ($p in $stragglers) {
+    & "C:\Windows\System32\taskkill.exe" /PID $p.ProcessId /F | Out-Null
+    $stragglersKilled++
+  }
+  Start-Sleep -Milliseconds 200
+}
+
+[pscustomobject][ordered]@{ killed = $true; reason = 'ok'; stragglers_killed = $stragglersKilled } | ConvertTo-Json -Compress
+exit 0
+POWERSHELL
+readonly powershell_kill
+
+# ps_quote_escape TEXT: doubles every character PowerShell accepts as a single-quote delimiter
+# (ASCII ' and U+2018, U+2019, U+201A, U+201B) into ps_escaped. Same as bin/win-open-url.
+ps_quote_escape() {
+  local out=$1 quote
+  for quote in "'" $'\xe2\x80\x98' $'\xe2\x80\x99' $'\xe2\x80\x9a' $'\xe2\x80\x9b'; do
+    out=${out//"$quote"/"$quote$quote"}
+  done
+  ps_escaped=$out
+}
+
+ps_quote_escape "$CDP_PORT"
+escaped_port=$ps_escaped
+ps_quote_escape "$PROFILE_DIR"
+escaped_profile=$ps_escaped
+
+script=${powershell_kill//__WCK_PORT__/$escaped_port}
+script=${script//__WCK_PROFILE__/$escaped_profile}
+
+# Stopped on purpose: noted before acting, while the lock is still held, so no relaunch can read the registry first.
+readonly KILLED_NOTE="$OWNERS_DIR.killed"
+note_was_there=0
+[[ -e $KILLED_NOTE ]] && note_was_there=1
+: >"$KILLED_NOTE" || printf 'bin/win-chrome-kill: could not write %s\n' "$KILLED_NOTE" >&2
+never_reached_windows() { (( note_was_there )) || rm -f -- "$KILLED_NOTE"; }
+
+envelope=$("$win_pwsh" -Command "$script") || {
+  wrapper_status=$?
+  # 64 and 69 are win-pwsh refusing before it starts PowerShell
+  [[ $wrapper_status != 64 && $wrapper_status != 69 ]] || never_reached_windows
+  printf 'bin/win-chrome-kill: win-pwsh wrapper invocation failed exit=%s\n' "$wrapper_status" >&2
+  exit 74
+}
+
+if ! /usr/bin/jq -e \
+    'type == "object" and
+     (keys | sort == ["exit_code","stderr","stdout"]) and
+     (.exit_code | type == "number") and
+     (.stdout | type == "string") and
+     (.stderr | type == "string")' \
+    <<<"$envelope" >/dev/null
+then
+  printf 'bin/win-chrome-kill: wrapper_envelope_invalid\n' >&2
+  exit 74
+fi
+
+envelope_stderr=$(/usr/bin/jq -r '.stderr' <<<"$envelope")
+if /usr/bin/grep -Fq 'UtilBindVsockAnyPort' <<<"$envelope_stderr" &&
+   /usr/bin/grep -Fq 'socket failed 1' <<<"$envelope_stderr"
+then
+  never_reached_windows
+  printf 'bin/win-chrome-kill: host_interop_denied\n%s\n' "$envelope_stderr" >&2
+  exit 69
+fi
+
+# Second half of the same teardown diagnostic: surface the PowerShell child's "diag:"-prefixed lines (the resolved kill
+# target logged above, or the not_found diagnostic) unconditionally -- on every code path, not
+# just failure paths -- so a captured run gives forensic evidence of what was actually targeted,
+# without depending on the caller having redirected stderr in a particular way.
+if /usr/bin/grep -q '^diag:' <<<"$envelope_stderr"; then
+  while IFS= read -r diag_line; do
+    printf 'bin/win-chrome-kill: %s\n' "$diag_line" >&2
+  done < <(/usr/bin/grep '^diag:' <<<"$envelope_stderr")
+fi
+
+child_exit=$(/usr/bin/jq -r '.exit_code' <<<"$envelope")
+
+case "$child_exit" in
+  0|4|6)
+    if ! result_json=$(/usr/bin/jq -cer '.stdout | fromjson' <<<"$envelope"); then
+      printf 'bin/win-chrome-kill: result_json_parse_failed\n' >&2
+      exit 74
+    fi
+
+    if ! /usr/bin/jq -e \
+        '(.killed | type == "boolean") and
+         (.reason | type == "string") and
+         (if .reason == "ok"
+          then (.stragglers_killed | type == "number")
+          else true end)' \
+        <<<"$result_json" >/dev/null
+    then
+      printf 'bin/win-chrome-kill: result_shape_invalid\n' >&2
+      exit 74
+    fi
+
+    printf '%s\n' "$result_json"
+    exit "$child_exit"
+    ;;
+  *)
+    captured_error=$(/usr/bin/jq -r '.stderr | gsub("[\\r\\n]+$"; "")' <<<"$envelope")
+    printf 'bin/win-chrome-kill: unexpected_exit_%s:%s\n' "$child_exit" "${captured_error:-no_stderr}" >&2
+    exit 74
+    ;;
+esac
